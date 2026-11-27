@@ -1,0 +1,6 @@
+{
+  "name": "NEMO AI",
+  "description": "Autonomous Android AI agent powered by NVIDIA OpenAI-compatible APIs with persistent Room tasks, tool calling, and foreground service execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

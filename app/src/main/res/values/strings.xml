@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">NEMO AI</string>
+    <string name="notification_channel_active_name">Active Agent Tasks</string>
+    <string name="notification_channel_active_desc">Persistent status and controls for running NEMO AI tasks</string>
+    <string name="notification_channel_alerts_name">Agent Alerts &amp; Confirmations</string>
+    <string name="notification_channel_alerts_desc">Notifications triggered by agent tools, budgets, and confirmation requests</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_stop">Stop</string>
+</resources>
