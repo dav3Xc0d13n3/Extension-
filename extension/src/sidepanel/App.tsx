@@ -6,6 +6,7 @@ import {
   parsePairingQrPayload,
   SidePanelStateSnapshot,
 } from "../shared/protocol";
+import { isTargetablePageUrl } from "../shared/targetTab";
 
 type ActiveTabView = "agent" | "history" | "tabs" | "monitor";
 
@@ -32,6 +33,8 @@ const INITIAL_SNAPSHOT: SidePanelStateSnapshot = {
   monitoredSessions: [],
   tabs: [],
   latestPageContext: null,
+  uiMode: typeof chrome !== "undefined" && !chrome.sidePanel ? "tab" : "sidepanel",
+  targetTab: null,
 };
 
 async function sendPanelCommand(msg: Record<string, unknown>): Promise<SidePanelStateSnapshot | null> {
@@ -58,6 +61,7 @@ export const App: React.FC = () => {
   const [goalInput, setGoalInput] = useState("");
   const [newTabUrl, setNewTabUrl] = useState("https://example.com");
   const [tabPendingClose, setTabPendingClose] = useState<CompanionTabInfo | null>(null);
+  const [showTabPicker, setShowTabPicker] = useState(false);
 
   useEffect(() => {
     void sendPanelCommand({ kind: "PANEL_GET_STATE" }).then((s) => {
@@ -82,6 +86,12 @@ export const App: React.FC = () => {
 
   const isPaired = Boolean(snap.deviceId);
   const isConnected = snap.connectionState === "connected";
+  const isFullTabMode = snap.uiMode === "tab" || (typeof chrome !== "undefined" && !chrome.sidePanel);
+
+  const targetableTabs = useMemo(
+    () => snap.tabs.filter((t) => isTargetablePageUrl(t.url)),
+    [snap.tabs]
+  );
 
   const expiryLabel = useMemo(() => {
     if (!snap.expiresAt) return "None";
@@ -176,6 +186,82 @@ export const App: React.FC = () => {
               Unpair
             </button>
           </div>
+        </div>
+      )}
+
+      {isFullTabMode && (
+        <div className="card" style={{ padding: "9px 11px" }}>
+          <div className="row-between">
+            <span className="section-title">Target Tab (Full-Tab Mode)</span>
+            <button
+              type="button"
+              className="btn btn-violet"
+              onClick={() => {
+                const next = !showTabPicker;
+                setShowTabPicker(next);
+                if (next) {
+                  void sendPanelCommand({ kind: "PANEL_GET_STATE" }).then((s) => s && setSnap(s));
+                }
+              }}
+            >
+              {showTabPicker ? "Close Picker" : "Pick Different Tab"}
+            </button>
+          </div>
+          {snap.targetTab ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                {snap.targetTab.title || "(Untitled webpage)"}
+              </div>
+              <div className="muted mono" style={{ wordBreak: "break-all" }}>
+                {snap.targetTab.url}
+              </div>
+            </div>
+          ) : (
+            <div className="muted">
+              No active non-extension webpage tab selected yet. Open a webpage tab or pick one.
+            </div>
+          )}
+
+          {showTabPicker && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+              {targetableTabs.length === 0 ? (
+                <div className="muted">No open HTTP/HTTPS webpage tabs available.</div>
+              ) : (
+                targetableTabs.map((tab) => {
+                  const isSelected = snap.targetTab?.tabId === tab.tabId;
+                  return (
+                    <div key={tab.tabId} className="list-item">
+                      <div className="row-between">
+                        <span style={{ fontWeight: isSelected ? 700 : 500 }}>
+                          {isSelected ? "● " : ""}
+                          {tab.title || "(Untitled)"}
+                        </span>
+                        <button
+                          type="button"
+                          className={`btn ${isSelected ? "btn-primary" : ""}`}
+                          disabled={isSelected}
+                          onClick={() => {
+                            void sendPanelCommand({
+                              kind: "PANEL_SELECT_TARGET_TAB",
+                              tabId: tab.tabId,
+                            }).then((s) => {
+                              if (s) setSnap(s);
+                              setShowTabPicker(false);
+                            });
+                          }}
+                        >
+                          {isSelected ? "Selected" : "Target"}
+                        </button>
+                      </div>
+                      <div className="muted mono" style={{ wordBreak: "break-all" }}>
+                        {tab.url}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
         </div>
       )}
 

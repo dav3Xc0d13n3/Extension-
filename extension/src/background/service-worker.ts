@@ -1,7 +1,24 @@
 import type { CompanionScope, CompanionTabInfo, PageContextPayload, ToolResultPayload } from "../shared/protocol";
+import { isTargetablePageUrl, TargetTabTracker } from "../shared/targetTab";
 import { BrowserBridge, CompanionClient } from "./companionClient";
 
 const KEEPALIVE_ALARM = "nemo-companion-keepalive";
+const hasSidePanelApi =
+  typeof chrome !== "undefined" &&
+  typeof chrome.sidePanel !== "undefined" &&
+  typeof chrome.sidePanel?.setPanelBehavior === "function";
+
+const targetTabTracker = new TargetTabTracker();
+
+function toCompanionTabInfo(t: chrome.tabs.Tab): CompanionTabInfo {
+  return {
+    tabId: t.id ?? 0,
+    windowId: t.windowId ?? 0,
+    title: (t.title || "").slice(0, 120),
+    url: (t.url || t.pendingUrl || "").slice(0, 260),
+    active: Boolean(t.active),
+  };
+}
 
 async function ensureContentScript(tabId: number): Promise<void> {
   try {
@@ -19,7 +36,59 @@ async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
   return tabs[0] ?? null;
 }
 
+async function getTargetTab(): Promise<chrome.tabs.Tab | null> {
+  if (hasSidePanelApi) {
+    return getActiveTab();
+  }
+  const allTabs = await chrome.tabs.query({});
+  const selected = targetTabTracker.selectTargetTab(allTabs, false);
+  return (selected as chrome.tabs.Tab | null) ?? null;
+}
+
+async function openOrFocusFullTabUi(clickedTab?: chrome.tabs.Tab): Promise<void> {
+  if (clickedTab) {
+    targetTabTracker.recordTabActivated(clickedTab);
+  }
+  const panelUrl = chrome.runtime.getURL("sidepanel.html");
+  const allTabs = await chrome.tabs.query({});
+  const existing = allTabs.find(
+    (t) =>
+      typeof t.id === "number" &&
+      typeof t.url === "string" &&
+      (t.url === panelUrl || t.url.startsWith(`${panelUrl}#`) || t.url.startsWith(`${panelUrl}?`))
+  );
+
+  if (existing?.id !== undefined) {
+    await chrome.tabs.update(existing.id, { active: true });
+    if (existing.windowId !== undefined && chrome.windows?.update) {
+      await chrome.windows.update(existing.windowId, { focused: true }).catch(() => undefined);
+    }
+    return;
+  }
+
+  await chrome.tabs.create({ url: panelUrl, active: true });
+}
+
 const chromeBrowserBridge: BrowserBridge = {
+  getUiMode(): "sidepanel" | "tab" {
+    return hasSidePanelApi ? "sidepanel" : "tab";
+  },
+
+  async getTargetTabInfo(): Promise<CompanionTabInfo | null> {
+    const tab = await getTargetTab();
+    if (!tab?.id || !isTargetablePageUrl(tab.url || tab.pendingUrl)) {
+      return null;
+    }
+    return toCompanionTabInfo(tab);
+  },
+
+  async setTargetTab(tabId: number): Promise<void> {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab && isTargetablePageUrl(tab.url || tab.pendingUrl)) {
+      targetTabTracker.setManualTargetTab(tabId);
+    }
+  },
+
   async getAllUrlsGranted(): Promise<boolean> {
     if (!chrome.permissions?.contains) return false;
     return chrome.permissions.contains({ origins: ["<all_urls>"] });
@@ -35,18 +104,15 @@ const chromeBrowserBridge: BrowserBridge = {
     return tabs
       .filter((t) => typeof t.id === "number")
       .slice(0, 30)
-      .map((t) => ({
-        tabId: t.id!,
-        windowId: t.windowId ?? 0,
-        title: (t.title || "").slice(0, 120),
-        url: (t.url || "").slice(0, 260),
-        active: Boolean(t.active),
-      }));
+      .map(toCompanionTabInfo);
   },
 
   async openTab(url: string): Promise<CompanionTabInfo> {
     const normalized = url.startsWith("http://") || url.startsWith("https://") ? url : `https://${url}`;
     const tab = await chrome.tabs.create({ url: normalized, active: true });
+    if (!hasSidePanelApi && tab.id !== undefined) {
+      targetTabTracker.recordTabActivated({ id: tab.id, url: tab.url || tab.pendingUrl || normalized });
+    }
     return {
       tabId: tab.id ?? 0,
       windowId: tab.windowId ?? 0,
@@ -57,16 +123,21 @@ const chromeBrowserBridge: BrowserBridge = {
   },
 
   async switchTab(tabId: number): Promise<void> {
-    await chrome.tabs.update(tabId, { active: true });
+    const updated = await chrome.tabs.update(tabId, { active: true });
+    if (!hasSidePanelApi && updated) {
+      targetTabTracker.recordTabActivated(updated);
+    }
   },
 
   async closeTab(tabId: number): Promise<void> {
     await chrome.tabs.remove(tabId);
+    targetTabTracker.recordTabRemoved(tabId);
   },
 
   async captureActivePageContext(): Promise<PageContextPayload | null> {
-    const tab = await getActiveTab();
-    if (!tab?.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("chrome-extension://")) {
+    const tab = await getTargetTab();
+    const tabUrl = tab?.url || tab?.pendingUrl;
+    if (!tab?.id || !isTargetablePageUrl(tabUrl)) {
       return null;
     }
     try {
@@ -122,10 +193,13 @@ const chromeBrowserBridge: BrowserBridge = {
             return { success: false, failureReason: "INVALID_ARGS", observed: "Missing url", untrusted: true };
           }
           const url = rawUrl.startsWith("http://") || rawUrl.startsWith("https://") ? rawUrl : `https://${rawUrl}`;
-          const active = await getActiveTab();
-          const updated = active?.id
-            ? await chrome.tabs.update(active.id, { url, active: true })
+          const target = await getTargetTab();
+          const updated = target?.id
+            ? await chrome.tabs.update(target.id, { url, active: hasSidePanelApi })
             : await chrome.tabs.create({ url, active: true });
+          if (!hasSidePanelApi && updated?.id !== undefined) {
+            targetTabTracker.setManualTargetTab(updated.id);
+          }
           return {
             success: true,
             observed: `Navigated tab #${updated.id ?? ""} to ${url}`,
@@ -137,12 +211,15 @@ const chromeBrowserBridge: BrowserBridge = {
           break;
       }
 
-      const tab = await getActiveTab();
-      if (!tab?.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("chrome-extension://")) {
+      const tab = await getTargetTab();
+      const tabUrl = tab?.url || tab?.pendingUrl;
+      if (!tab?.id || !isTargetablePageUrl(tabUrl)) {
         return {
           success: false,
           failureReason: "TAB_NOT_ACCESSIBLE",
-          observed: "Active browser tab is restricted (chrome://) or unavailable.",
+          observed: hasSidePanelApi
+            ? "Active browser tab is restricted (chrome://) or unavailable."
+            : "No accessible webpage tab targeted. Open a webpage or pick a target tab in NEMO AI.",
           requiresUserManualAction: true,
           untrusted: true,
         };
@@ -267,14 +344,52 @@ const chromeBrowserBridge: BrowserBridge = {
 
 const client = new CompanionClient(chromeBrowserBridge);
 
-// Push live state snapshots to open Side Panel pages
+// Push live state snapshots to open Side Panel / Full-Tab UI pages
 client.subscribe((snapshot) => {
   chrome.runtime.sendMessage({ kind: "STATE_UPDATE", snapshot }).catch(() => undefined);
 });
 
+if (!hasSidePanelApi && chrome.action?.onClicked) {
+  chrome.action.onClicked.addListener((tab) => {
+    void openOrFocusFullTabUi(tab);
+  });
+}
+
+if (chrome.tabs?.onActivated) {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    void (async () => {
+      const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
+      if (tab) {
+        targetTabTracker.recordTabActivated(tab);
+      }
+      await readyPromise;
+      await client.refreshPermissionsAndTabs();
+    })();
+  });
+}
+
+if (chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (changeInfo.url || changeInfo.title || changeInfo.status === "complete") {
+      targetTabTracker.recordTabUpdated(tab);
+      void readyPromise.then(() => client.refreshPermissionsAndTabs());
+    }
+  });
+}
+
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    targetTabTracker.recordTabRemoved(tabId);
+    void readyPromise.then(() => client.refreshPermissionsAndTabs());
+  });
+}
+
 const readyPromise = (async () => {
-  if (chrome.sidePanel?.setPanelBehavior) {
+  if (hasSidePanelApi && chrome.sidePanel?.setPanelBehavior) {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
+  } else if (chrome.tabs?.query) {
+    const initialTabs = await chrome.tabs.query({}).catch(() => []);
+    targetTabTracker.selectTargetTab(initialTabs, false);
   }
   await client.initializeFromStorage();
   if (chrome.alarms?.create) {
@@ -309,6 +424,7 @@ export type SidePanelRequest =
   | { kind: "PANEL_CONFIRMATION_RESPONSE"; confirmationId: string; taskId?: number; approved: boolean }
   | { kind: "PANEL_SHARE_PAGE_CONTEXT" }
   | { kind: "PANEL_TAB_ACTION"; action: "list_tabs" | "open_tab" | "switch_tab" | "close_tab"; url?: string; tabId?: number; confirmed?: boolean }
+  | { kind: "PANEL_SELECT_TARGET_TAB"; tabId: number }
   | { kind: "PANEL_REQUEST_ALL_URLS" };
 
 chrome.runtime.onMessage.addListener((msg: SidePanelRequest, _sender, sendResponse) => {
@@ -360,6 +476,10 @@ chrome.runtime.onMessage.addListener((msg: SidePanelRequest, _sender, sendRespon
           tabId: msg.tabId,
           confirmed: msg.confirmed,
         });
+        sendResponse({ ok: true, snapshot: client.getSnapshot() });
+        break;
+      case "PANEL_SELECT_TARGET_TAB":
+        await client.selectTargetTab(msg.tabId);
         sendResponse({ ok: true, snapshot: client.getSnapshot() });
         break;
       case "PANEL_REQUEST_ALL_URLS":

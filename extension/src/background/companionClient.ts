@@ -60,6 +60,9 @@ export interface BrowserBridge {
   closeTab(tabId: number): Promise<void>;
   executeOnActiveTab(toolName: string, args: Record<string, unknown>): Promise<Omit<ToolResultPayload, "callId" | "toolName">>;
   captureActivePageContext(): Promise<PageContextPayload | null>;
+  getUiMode?: () => "sidepanel" | "tab";
+  getTargetTabInfo?: () => Promise<CompanionTabInfo | null>;
+  setTargetTab?: (tabId: number) => Promise<void>;
 }
 
 export class CompanionClient {
@@ -102,6 +105,8 @@ export class CompanionClient {
     monitoredSessions: [],
     tabs: [],
     latestPageContext: null,
+    uiMode: "sidepanel",
+    targetTab: null,
   };
 
   private listeners = new Set<PanelListener>();
@@ -129,11 +134,17 @@ export class CompanionClient {
     const meta = await loadCompanionMeta();
     const secrets = await loadSessionSecrets();
     const tabs = await this.browser.listTabs().catch(() => []);
+    const uiMode = this.browser.getUiMode ? this.browser.getUiMode() : "sidepanel";
+    const targetTab = this.browser.getTargetTabInfo
+      ? await this.browser.getTargetTabInfo().catch(() => null)
+      : null;
 
     this.state = {
       ...this.state,
       hasAllUrlsPermission: hasPerms,
       tabs,
+      uiMode,
+      targetTab,
     };
 
     if (meta && secrets && secrets.deviceId === meta.deviceId) {
@@ -165,8 +176,19 @@ export class CompanionClient {
   async refreshPermissionsAndTabs(): Promise<void> {
     const hasPerms = await this.browser.getAllUrlsGranted();
     const tabs = await this.browser.listTabs().catch(() => []);
-    this.state = { ...this.state, hasAllUrlsPermission: hasPerms, tabs };
+    const uiMode = this.browser.getUiMode ? this.browser.getUiMode() : this.state.uiMode;
+    const targetTab = this.browser.getTargetTabInfo
+      ? await this.browser.getTargetTabInfo().catch(() => this.state.targetTab)
+      : this.state.targetTab;
+    this.state = { ...this.state, hasAllUrlsPermission: hasPerms, tabs, uiMode, targetTab };
     this.emit();
+  }
+
+  async selectTargetTab(tabId: number): Promise<void> {
+    if (this.browser.setTargetTab) {
+      await this.browser.setTargetTab(tabId);
+    }
+    await this.refreshPermissionsAndTabs();
   }
 
   async pair(params: {
@@ -368,7 +390,10 @@ export class CompanionClient {
       await this.browser.closeTab(opts.tabId);
     }
     const tabs = await this.browser.listTabs();
-    this.setState({ tabs, lastError: null });
+    const targetTab = this.browser.getTargetTabInfo
+      ? await this.browser.getTargetTabInfo().catch(() => this.state.targetTab)
+      : this.state.targetTab;
+    this.setState({ tabs, targetTab, lastError: null });
     if (this.ws?.readyState === WebSocket.OPEN && this.aesKeyBytes && this.state.deviceId) {
       await this.sendEncrypted("session.status", {
         action,
@@ -625,7 +650,10 @@ export class CompanionClient {
           };
           await this.sendEncrypted("tool.result", result as unknown as Record<string, unknown>, req.callId);
           const tabs = await this.browser.listTabs().catch(() => this.state.tabs);
-          this.setState({ tabs });
+          const targetTab = this.browser.getTargetTabInfo
+            ? await this.browser.getTargetTabInfo().catch(() => this.state.targetTab)
+            : this.state.targetTab;
+          this.setState({ tabs, targetTab });
         }
         break;
       }

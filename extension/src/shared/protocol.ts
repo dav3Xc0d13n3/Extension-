@@ -277,6 +277,8 @@ export interface SidePanelStateSnapshot {
   monitoredSessions: MonitoredSessionSummary[];
   tabs: CompanionTabInfo[];
   latestPageContext: PageContextPayload | null;
+  uiMode: "sidepanel" | "tab";
+  targetTab: CompanionTabInfo | null;
 }
 
 export interface ParsedPairingQr {
