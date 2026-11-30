@@ -18,6 +18,10 @@ class NemoApplication : Application() {
         container.notificationHelper.ensureChannels()
         appScope.launch {
             container.taskCoordinator.recoverInterruptedTasksOnLaunch()
+            container.sessionMonitorManager.recoverActiveSessions()
+            if (container.settingsStore.settings.value.companionEnabled) {
+                container.companionGateway.startServer()
+            }
         }
     }
 }

@@ -21,6 +21,8 @@ class TaskRepository(
 
     suspend fun getActiveTasks(): List<AgentTask> = taskDao.getActiveTasks()
 
+    suspend fun getRateLimitedTasks(): List<AgentTask> = taskDao.getRateLimitedTasks()
+
     suspend fun getSteps(taskId: Long): List<TaskStep> = stepDao.getStepsForTask(taskId)
 
     suspend fun getEvents(taskId: Long): List<TaskEvent> = eventDao.getEventsForTask(taskId)
@@ -33,7 +35,9 @@ class TaskRepository(
         modelId: String,
         maxRequests: Int,
         maxTokens: Int,
-        maxDurationMs: Long
+        maxDurationMs: Long,
+        maxRetries: Int = 6,
+        maxReplans: Int = 2
     ): Long {
         val now = System.currentTimeMillis()
         val task = AgentTask(
@@ -43,6 +47,8 @@ class TaskRepository(
             maxRequests = maxRequests,
             maxTokens = maxTokens,
             maxDurationMs = maxDurationMs,
+            maxRetries = maxRetries,
+            maxReplans = maxReplans,
             createdAt = now,
             updatedAt = now
         )
@@ -130,5 +136,9 @@ class TaskRepository(
 
     suspend fun deleteTask(taskId: Long) {
         taskDao.deleteTaskById(taskId)
+    }
+
+    suspend fun clearHistory() {
+        taskDao.deleteAllHistoryTasks()
     }
 }

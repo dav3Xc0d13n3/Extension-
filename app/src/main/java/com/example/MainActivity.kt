@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var openTaskId by mutableStateOf<Long?>(null)
+    private var openSessionsRequested by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,7 +35,8 @@ class MainActivity : ComponentActivity() {
             NemoAiTheme {
                 NemoApp(
                     viewModel = viewModel,
-                    initialTaskId = openTaskId
+                    initialTaskId = openTaskId,
+                    initialOpenSessions = openSessionsRequested
                 )
             }
         }
@@ -49,6 +51,9 @@ class MainActivity : ComponentActivity() {
         val taskId = intent?.getLongExtra(AgentNotificationHelper.EXTRA_OPEN_TASK_ID, -1L) ?: -1L
         if (taskId > 0L) {
             openTaskId = taskId
+        }
+        if (intent?.getBooleanExtra(AgentNotificationHelper.EXTRA_OPEN_SESSIONS, false) == true) {
+            openSessionsRequested = true
         }
     }
 }

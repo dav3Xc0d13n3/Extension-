@@ -3,23 +3,33 @@ package com.example.agent
 import com.example.ai.ChatCompletionRequest
 import com.example.ai.ChatMessageDto
 import com.example.ai.FunctionCallDto
+import com.example.ai.GlobalRateLimitCoordinator
 import com.example.ai.LlmClient
 import com.example.ai.LlmException
 import com.example.ai.LlmStreamEvent
 import com.example.ai.ToolCallDto
+import com.example.browser.BrowserController
 import com.example.data.AgentTask
 import com.example.data.StepPhase
 import com.example.data.StepStatus
 import com.example.data.TaskRepository
 import com.example.data.TaskStatus
 import com.example.data.TaskStep
+import com.example.data.UsageRepository
+import com.example.recovery.FailureSignal
+import com.example.recovery.RecoveryEngine
+import com.example.recovery.RecoveryStrategy
+import com.example.recovery.StuckTaskWatchdog
 import com.example.service.AgentNotificationSink
+import com.example.service.RateLimitResumeScheduler
 import com.example.settings.ProviderSettings
 import com.example.settings.SafeLogger
 import com.example.tools.ToolExecutionContext
 import com.example.tools.ToolRegistry
+import com.example.voice.VoiceOutputController
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -55,7 +65,15 @@ class AgentEngine(
         encodeDefaults = true
         explicitNulls = false
     },
-    private val nowMs: () -> Long = { System.currentTimeMillis() }
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val recoveryEngine: RecoveryEngine = RecoveryEngine(logger = logger, nowMs = nowMs),
+    private val contextManager: ContextManager = ContextManager(logger = logger),
+    private val usageRepository: UsageRepository? = null,
+    private val rateLimitCoordinator: GlobalRateLimitCoordinator? = null,
+    private val rateLimitResumeScheduler: RateLimitResumeScheduler? = null,
+    private val stuckWatchdog: StuckTaskWatchdog? = null,
+    private val voiceOutput: VoiceOutputController? = null,
+    private val browserController: BrowserController? = null
 ) {
     private class TaskInterruptedException(val targetStatus: TaskStatus) : Exception()
 
@@ -101,12 +119,23 @@ class AgentEngine(
             return
         }
         if (settings.apiKey.isBlank()) {
-            failTask(task, "NVIDIA API key is missing. Open Settings to configure it.", progressListener)
+            rateLimitCoordinator?.recordUnavailable("NVIDIA API key is missing.")
+            pauseForAttention(
+                task = task,
+                conversation = emptyList(),
+                prompt = "NVIDIA API key is missing. Add your key in Settings to run AI tasks.",
+                progressListener = progressListener
+            )
             return
         }
         val activeModel = task.modelId.ifBlank { settings.selectedModel }
         if (activeModel.isBlank()) {
-            failTask(task, "No model selected. Run 'Test connection' in Settings and pick a model.", progressListener)
+            pauseForAttention(
+                task = task,
+                conversation = emptyList(),
+                prompt = "No model selected. Run 'Test connection' in Settings and pick a model.",
+                progressListener = progressListener
+            )
             return
         }
         if (task.modelId != activeModel) {
@@ -114,14 +143,26 @@ class AgentEngine(
             taskRepository.updateTask(task)
         }
 
+        // Check global rate-limit cooldown before making any API call
+        if (rateLimitCoordinator?.isInCooldown() == true) {
+            val remMs = rateLimitCoordinator.remainingCooldownMs().coerceAtLeast(1_000L)
+            suspendForRateLimit(
+                task = task,
+                conversation = parseConversation(task.conversationJson),
+                cooldownMs = remMs,
+                settings = settings,
+                reason = "Global rate-limit cooldown active (${remMs / 1000L}s remaining).",
+                progressListener = progressListener
+            )
+            return
+        }
+
         // Restore from latest checkpoint if task was previously running / paused / killed
         val latestCheckpoint = taskRepository.getLatestCheckpoint(taskId)
         val conversation = mutableListOf<ChatMessageDto>()
         if (latestCheckpoint != null) {
-            val restored = runCatching {
-                json.decodeFromString<List<ChatMessageDto>>(latestCheckpoint.conversationJson)
-            }.getOrNull()
-            if (!restored.isNullOrEmpty()) {
+            val restored = parseConversation(latestCheckpoint.conversationJson)
+            if (restored.isNotEmpty()) {
                 conversation.addAll(restored)
                 task = task.copy(
                     currentStepIndex = maxOf(task.currentStepIndex, latestCheckpoint.stepIndex),
@@ -139,31 +180,62 @@ class AgentEngine(
                 )
             }
         } else if (task.conversationJson.isNotBlank() && task.conversationJson != "[]") {
-            val savedMsgs = runCatching {
-                json.decodeFromString<List<ChatMessageDto>>(task.conversationJson)
-            }.getOrNull()
-            if (!savedMsgs.isNullOrEmpty()) {
-                conversation.addAll(savedMsgs)
-            }
+            conversation.addAll(parseConversation(task.conversationJson))
+        }
+
+        voiceOutput?.setHasActiveTask(true)
+        stuckWatchdog?.startWatching(
+            taskId = taskId,
+            timeoutMs = settings.stuckTimeoutSec.coerceAtLeast(15) * 1000L
+        ) { stuckTaskId, idleMs ->
+            val current = taskRepository.getTask(stuckTaskId) ?: return@startWatching
+            val decision = recoveryEngine.evaluateAndRecord(
+                signal = FailureSignal.StuckTaskFailure(
+                    taskId = stuckTaskId,
+                    idleMs = idleMs,
+                    phase = current.currentPhase.name
+                ),
+                replanCount = current.replanCount,
+                maxReplans = current.maxReplans,
+                hasCheckpoint = taskRepository.getLatestCheckpoint(stuckTaskId) != null
+            )
+            taskRepository.logEvent(
+                taskId = stuckTaskId,
+                eventType = "RECOVERY",
+                title = "Watchdog: ${decision.strategy.name}",
+                detail = decision.outcome
+            )
+            signalPause(stuckTaskId)
+            notificationSink.showAttentionNotification(
+                taskId = stuckTaskId,
+                title = "NEMO AI Task Watchdog",
+                message = decision.userPrompt ?: decision.outcome,
+                withApproveDenyActions = false
+            )
         }
 
         try {
+            // Check budgets immediately on entry/resume
+            if (!checkBudget(task, conversation, progressListener)) return
+
             // 1. PLAN PHASE (only once up-front if planJson is not yet created)
             if (task.planJson.isNullOrBlank()) {
                 if (abortIfSignaled(task, conversation, progressListener)) return
-                if (!checkBudgetBeforeRequest(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, progressListener)) return
 
                 task = task.copy(status = TaskStatus.PLANNING, currentPhase = StepPhase.PLAN)
                 taskRepository.updateTask(task)
                 progressListener?.onProgressChanged(task, StepPhase.PLAN, "Planning steps...")
+                stuckWatchdog?.markProgress(taskId)
 
                 val planMessages = listOf(
                     ChatMessageDto(role = "system", content = PromptSecurity.SYSTEM_PROMPT),
                     ChatMessageDto(role = "user", content = PromptSecurity.buildPlanPrompt(task.goal))
                 )
                 val reqStart = nowMs()
-                val planResult = executeLlmTurn(
-                    taskId = taskId,
+                val planResult = executeLlmTurnWithRecovery(
+                    task = task,
+                    conversation = conversation,
                     phase = StepPhase.PLAN,
                     baseUrl = settings.baseUrl,
                     apiKey = settings.apiKey,
@@ -173,22 +245,22 @@ class AgentEngine(
                         tools = null,
                         stream = true
                     ),
-                    onRetryStatus = { reason ->
-                        task = task.copy(status = TaskStatus.RETRYING)
-                        taskRepository.updateTask(task)
-                        taskRepository.logEvent(taskId, "RETRY", "Retrying API request", reason)
-                    }
-                )
+                    settings = settings,
+                    progressListener = progressListener
+                ) ?: return
+
                 val reqElapsed = (nowMs() - reqStart).coerceAtLeast(1L)
-                task = task.copy(
-                    usedRequests = task.usedRequests + 1,
-                    usedTokens = task.usedTokens + planResult.totalTokens,
-                    elapsedDurationMs = task.elapsedDurationMs + reqElapsed
+                task = planResult.first.copy(
+                    usedRequests = planResult.first.usedRequests + 1,
+                    usedTokens = planResult.first.usedTokens + planResult.second.totalTokens,
+                    elapsedDurationMs = planResult.first.elapsedDurationMs + reqElapsed
                 )
+                recordUsage(task, planResult.second.promptTokens, planResult.second.completionTokens, planResult.second.totalTokens)
+                stuckWatchdog?.markProgress(taskId)
 
                 if (abortIfSignaled(task, conversation, progressListener)) return
 
-                val parsedPlan = PromptSecurity.parsePlanPayload(planResult.assistantContent, json)
+                val parsedPlan = PromptSecurity.parsePlanPayload(planResult.second.assistantContent, json)
                 val stepDrafts = parsedPlan?.steps?.takeIf { it.isNotEmpty() } ?: listOf(
                     PlanStepDraft(
                         title = "Execute goal",
@@ -244,7 +316,7 @@ class AgentEngine(
                     usedTokens = task.usedTokens,
                     elapsedDurationMs = task.elapsedDurationMs
                 )
-                if (!checkBudgetAfterRequest(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, progressListener)) return
             }
 
             // Ensure conversation has system & user context if resuming from edge state
@@ -264,7 +336,38 @@ class AgentEngine(
             while (true) {
                 coroutineContext.ensureActive()
                 if (abortIfSignaled(task, conversation, progressListener)) return
-                if (!checkBudgetBeforeRequest(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, progressListener)) return
+
+                // Context compaction before LLM call
+                val currentSteps = taskRepository.getSteps(taskId)
+                val compaction = contextManager.compactIfNeeded(
+                    taskId = taskId,
+                    goal = task.goal,
+                    steps = currentSteps,
+                    messages = conversation,
+                    constraints = listOf(
+                        "Requests ${task.usedRequests}/${task.maxRequests}",
+                        "Tokens ${task.usedTokens}/${task.maxTokens}",
+                        "Retries ${task.usedRetries}/${task.maxRetries}",
+                        "Replans ${task.replanCount}/${task.maxReplans}"
+                    ),
+                    unresolvedDecisions = listOfNotNull(task.pendingConfirmationPrompt),
+                    thresholdTokens = settings.contextSummaryThresholdTokens,
+                    modelId = activeModel,
+                    settings = settings,
+                    apiAvailable = rateLimitCoordinator?.apiHealthState?.value?.isOfflineOrDown != true,
+                    llmClient = llmClient
+                )
+                if (compaction.droppedRawObservations > 0 || compaction.usedModelCall) {
+                    conversation.clear()
+                    conversation.addAll(compaction.messages)
+                    taskRepository.logEvent(
+                        taskId = taskId,
+                        eventType = "CONTEXT",
+                        title = if (compaction.usedModelCall) "Context summarized (model)" else "Context compacted (local)",
+                        detail = "Dropped ${compaction.droppedRawObservations} old entries; est. ${compaction.estimatedTokensBefore} -> ${compaction.estimatedTokensAfter} tokens"
+                    )
+                }
 
                 task = task.copy(status = TaskStatus.RUNNING, currentPhase = StepPhase.EXECUTE)
                 taskRepository.updateTask(task)
@@ -273,10 +376,12 @@ class AgentEngine(
                     StepPhase.EXECUTE,
                     "Executing step ${task.currentStepIndex + 1}"
                 )
+                stuckWatchdog?.markProgress(taskId)
 
                 val reqStart = nowMs()
-                val result = executeLlmTurn(
-                    taskId = taskId,
+                val turnPair = executeLlmTurnWithRecovery(
+                    task = task,
+                    conversation = conversation,
                     phase = StepPhase.EXECUTE,
                     baseUrl = settings.baseUrl,
                     apiKey = settings.apiKey,
@@ -287,12 +392,12 @@ class AgentEngine(
                         toolChoice = "auto",
                         stream = true
                     ),
-                    onRetryStatus = { reason ->
-                        task = task.copy(status = TaskStatus.RETRYING)
-                        taskRepository.updateTask(task)
-                        taskRepository.logEvent(taskId, "RETRY", "Retrying API request", reason)
-                    }
-                )
+                    settings = settings,
+                    progressListener = progressListener
+                ) ?: return
+
+                task = turnPair.first
+                val result = turnPair.second
                 val reqElapsed = (nowMs() - reqStart).coerceAtLeast(1L)
                 task = task.copy(
                     status = TaskStatus.RUNNING,
@@ -300,6 +405,8 @@ class AgentEngine(
                     usedTokens = task.usedTokens + result.totalTokens,
                     elapsedDurationMs = task.elapsedDurationMs + reqElapsed
                 )
+                recordUsage(task, result.promptTokens, result.completionTokens, result.totalTokens)
+                stuckWatchdog?.markProgress(taskId)
 
                 if (abortIfSignaled(task, conversation, progressListener)) return
 
@@ -342,7 +449,7 @@ class AgentEngine(
                         )
                     )
                     task = saveLoopCheckpoint(task, conversation, StepPhase.SAVE, "Waiting for tool action")
-                    if (!checkBudgetAfterRequest(task, conversation, progressListener)) return
+                    if (!checkBudget(task, conversation, progressListener)) return
                     continue
                 }
 
@@ -379,6 +486,10 @@ class AgentEngine(
                         )
                     }
 
+                    val approvedActionsSet = runCatching {
+                        json.decodeFromString<List<String>>(task.approvedActionsJson).toSet()
+                    }.getOrDefault(emptySet())
+
                     val toolStart = nowMs()
                     val toolResult = if (toolCall.parseError != null) {
                         com.example.tools.ToolResult(
@@ -400,12 +511,14 @@ class AgentEngine(
                                 elapsedDurationMs = task.elapsedDurationMs,
                                 taskRepository = taskRepository,
                                 notificationSink = notificationSink,
+                                approvedActions = approvedActionsSet,
                                 isCancelledOrPaused = { checkControlSignal(taskId) != null }
                             )
                         )
                     }
                     val toolDuration = (nowMs() - toolStart).coerceAtLeast(0L)
                     task = task.copy(elapsedDurationMs = task.elapsedDurationMs + toolDuration)
+                    stuckWatchdog?.markProgress(taskId)
 
                     // OBSERVE PHASE
                     task = task.copy(currentPhase = StepPhase.OBSERVE)
@@ -427,17 +540,29 @@ class AgentEngine(
                     )
 
                     if (activePlanStep != null && !toolResult.requiresUserAction) {
+                        val stepSucceeded = toolResult.success
                         taskRepository.updateStep(
                             activePlanStep.copy(
-                                status = if (toolResult.success) StepStatus.COMPLETED else StepStatus.FAILED,
+                                status = if (stepSucceeded) StepStatus.COMPLETED else StepStatus.FAILED,
                                 toolName = toolCall.name,
                                 toolInputJson = toolCall.argumentsJson,
                                 toolOutput = toolResult.output,
                                 completedAt = nowMs()
                             )
                         )
-                        val nextIdx = (task.currentStepIndex + 1).coerceAtMost((task.totalSteps - 1).coerceAtLeast(0))
-                        task = task.copy(currentStepIndex = nextIdx)
+                        if (stepSucceeded) {
+                            recoveryEngine.recordActionSuccess(
+                                taskId,
+                                "${toolCall.name}:${toolCall.argumentsJson.trim().take(80)}"
+                            )
+                            voiceOutput?.narrateVerifiedStep(
+                                stepTitle = activePlanStep.title,
+                                stepVerified = true,
+                                settings = settings
+                            )
+                            val nextIdx = (task.currentStepIndex + 1).coerceAtMost((task.totalSteps - 1).coerceAtLeast(0))
+                            task = task.copy(currentStepIndex = nextIdx)
+                        }
                     }
 
                     if (toolResult.requiresUserAction) {
@@ -449,6 +574,7 @@ class AgentEngine(
                             pendingConfirmationAction = toolResult.confirmationActionSummary,
                             pendingConfirmationRisk = toolResult.confirmationRisk,
                             pendingConfirmationToolCallId = toolCall.id,
+                            pendingConfirmationActionKey = toolResult.confirmationActionKey,
                             confirmationDecision = null,
                             conversationJson = serializedConv
                         )
@@ -458,6 +584,12 @@ class AgentEngine(
                             eventType = "CONFIRMATION",
                             title = "Waiting for user confirmation",
                             detail = toolResult.confirmationPrompt.orEmpty()
+                        )
+                        notificationSink.showAttentionNotification(
+                            taskId = taskId,
+                            title = "NEMO AI Confirmation Required",
+                            message = toolResult.confirmationPrompt ?: "Approve pending action?",
+                            withApproveDenyActions = true
                         )
                         taskRepository.saveCheckpoint(
                             taskId = taskId,
@@ -478,6 +610,75 @@ class AgentEngine(
                         return
                     }
 
+                    // Route every tool failure through central RecoveryEngine
+                    if (!toolResult.success) {
+                        val hasCheckpoint = taskRepository.getLatestCheckpoint(taskId) != null
+                        val decision = recoveryEngine.evaluateAndRecord(
+                            signal = FailureSignal.ToolFailure(
+                                taskId = taskId,
+                                toolName = toolCall.name,
+                                rawArgs = toolCall.argumentsJson,
+                                output = toolResult.output,
+                                isParseOrValidationError = toolCall.parseError != null ||
+                                    toolResult.output.startsWith("Validation error", ignoreCase = true)
+                            ),
+                            replanCount = task.replanCount,
+                            maxReplans = task.maxReplans,
+                            hasCheckpoint = hasCheckpoint,
+                            canReloadSafely = browserController != null
+                        )
+                        task = task.copy(usedRetries = task.usedRetries + 1)
+                        taskRepository.logEvent(
+                            taskId = taskId,
+                            eventType = "RECOVERY",
+                            title = "Recovery: ${decision.failureType.name} -> ${decision.strategy.name}",
+                            detail = decision.outcome
+                        )
+
+                        when (decision.strategy) {
+                            RecoveryStrategy.WAIT -> {
+                                if (decision.waitMs > 0L) delay(decision.waitMs)
+                            }
+                            RecoveryStrategy.RELOAD_IF_SAFE -> {
+                                browserController?.reloadIfSafe(force = false)
+                            }
+                            RecoveryStrategy.REPLAN -> {
+                                task = task.copy(replanCount = task.replanCount + 1)
+                            }
+                            RecoveryStrategy.RESTORE_CHECKPOINT -> {
+                                val cp = taskRepository.getLatestCheckpoint(taskId)
+                                val cpMsgs = cp?.let { parseConversation(it.conversationJson) }.orEmpty()
+                                if (cpMsgs.isNotEmpty()) {
+                                    conversation.clear()
+                                    conversation.addAll(cpMsgs)
+                                }
+                            }
+                            RecoveryStrategy.ASK_USER, RecoveryStrategy.PAUSE_SAFELY -> {
+                                val reason = decision.userPrompt ?: decision.outcome
+                                notificationSink.showAttentionNotification(
+                                    taskId = taskId,
+                                    title = "NEMO AI Needs Attention",
+                                    message = reason,
+                                    withApproveDenyActions = false
+                                )
+                                pauseTask(task, conversation, reason, progressListener)
+                                clearStreamingState()
+                                return
+                            }
+                            else -> Unit
+                        }
+
+                        decision.modelGuidance?.let { guidance ->
+                            conversation.add(
+                                ChatMessageDto(
+                                    role = "user",
+                                    content = "RECOVERY GUIDANCE (${decision.strategy.name}): $guidance"
+                                )
+                            )
+                        }
+                        if (!checkBudget(task, conversation, progressListener)) return
+                    }
+
                     if (toolResult.finishSummary != null) {
                         pendingFinishSummary = toolResult.finishSummary
                         pendingFinishNotes = toolResult.finishVerificationNotes
@@ -489,11 +690,12 @@ class AgentEngine(
                 // VERIFY PHASE (mandatory after finish_task before COMPLETED)
                 if (pendingFinishSummary != null) {
                     if (abortIfSignaled(task, conversation, progressListener)) return
-                    if (!checkBudgetBeforeRequest(task, conversation, progressListener)) return
+                    if (!checkBudget(task, conversation, progressListener)) return
 
                     task = task.copy(currentPhase = StepPhase.VERIFY)
                     taskRepository.updateTask(task)
                     progressListener?.onProgressChanged(task, StepPhase.VERIFY, "Verifying completion...")
+                    stuckWatchdog?.markProgress(taskId)
 
                     val verifyMessages = conversation + ChatMessageDto(
                         role = "user",
@@ -505,8 +707,9 @@ class AgentEngine(
                     )
 
                     val verifyStart = nowMs()
-                    val verifyResult = executeLlmTurn(
-                        taskId = taskId,
+                    val verifyPair = executeLlmTurnWithRecovery(
+                        task = task,
+                        conversation = conversation,
                         phase = StepPhase.VERIFY,
                         baseUrl = settings.baseUrl,
                         apiKey = settings.apiKey,
@@ -516,12 +719,12 @@ class AgentEngine(
                             tools = null,
                             stream = true
                         ),
-                        onRetryStatus = { reason ->
-                            task = task.copy(status = TaskStatus.RETRYING)
-                            taskRepository.updateTask(task)
-                            taskRepository.logEvent(taskId, "RETRY", "Retrying verification", reason)
-                        }
-                    )
+                        settings = settings,
+                        progressListener = progressListener
+                    ) ?: return
+
+                    task = verifyPair.first
+                    val verifyResult = verifyPair.second
                     val verifyElapsed = (nowMs() - verifyStart).coerceAtLeast(1L)
                     task = task.copy(
                         status = TaskStatus.RUNNING,
@@ -529,6 +732,8 @@ class AgentEngine(
                         usedTokens = task.usedTokens + verifyResult.totalTokens,
                         elapsedDurationMs = task.elapsedDurationMs + verifyElapsed
                     )
+                    recordUsage(task, verifyResult.promptTokens, verifyResult.completionTokens, verifyResult.totalTokens)
+                    stuckWatchdog?.markProgress(taskId)
 
                     if (abortIfSignaled(task, conversation, progressListener)) return
 
@@ -572,7 +777,9 @@ class AgentEngine(
                             currentPhase = StepPhase.SAVE,
                             resultSummary = pendingFinishSummary,
                             verificationNotes = verifyNotes,
-                            conversationJson = serializedConv
+                            conversationJson = serializedConv,
+                            budgetPauseReason = null,
+                            rateLimitResumeAtMs = null
                         )
                         taskRepository.updateTask(task)
                         taskRepository.saveCheckpoint(
@@ -585,10 +792,16 @@ class AgentEngine(
                             usedTokens = task.usedTokens,
                             elapsedDurationMs = task.elapsedDurationMs
                         )
-                        notificationSink.showAlertNotification(
-                            taskId,
-                            "NEMO AI Task Completed",
-                            pendingFinishSummary
+                        notificationSink.showResultNotification(
+                            taskId = taskId,
+                            title = "NEMO AI Task Completed",
+                            message = pendingFinishSummary,
+                            isSuccess = true
+                        )
+                        voiceOutput?.narrateTaskCompletion(
+                            summary = pendingFinishSummary,
+                            taskVerified = true,
+                            settings = settings
                         )
                         progressListener?.onProgressChanged(task, StepPhase.SAVE, "Completed")
                         clearStreamingState()
@@ -610,13 +823,7 @@ class AgentEngine(
                     phase = StepPhase.SAVE,
                     summary = "Completed execute/observe cycle (step ${task.currentStepIndex + 1})"
                 )
-                if (!checkBudgetAfterRequest(task, conversation, progressListener)) return
-            }
-        } catch (e: LlmException) {
-            if (checkControlSignal(taskId) == TaskStatus.CANCELLED) {
-                markCancelled(task, conversation, progressListener)
-            } else {
-                failTask(task, logger.redact(e.message ?: "NVIDIA API error"), progressListener)
+                if (!checkBudget(task, conversation, progressListener)) return
             }
         } catch (e: TaskInterruptedException) {
             if (e.targetStatus == TaskStatus.CANCELLED) {
@@ -634,7 +841,133 @@ class AgentEngine(
         } catch (e: Exception) {
             failTask(task, logger.redact(e.message ?: "Unexpected agent failure"), progressListener)
         } finally {
+            stuckWatchdog?.stopWatching(taskId)
+            voiceOutput?.setHasActiveTask(false)
             clearStreamingState()
+        }
+    }
+
+    private suspend fun executeLlmTurnWithRecovery(
+        task: AgentTask,
+        conversation: MutableList<ChatMessageDto>,
+        phase: StepPhase,
+        baseUrl: String,
+        apiKey: String,
+        request: ChatCompletionRequest,
+        settings: ProviderSettings,
+        progressListener: TaskProgressListener?
+    ): Pair<AgentTask, com.example.ai.ChatCompletionResult>? {
+        var currentTask = task
+        while (true) {
+            if (rateLimitCoordinator?.isInCooldown() == true) {
+                val remMs = rateLimitCoordinator.remainingCooldownMs().coerceAtLeast(1_000L)
+                suspendForRateLimit(
+                    task = currentTask,
+                    conversation = conversation,
+                    cooldownMs = remMs,
+                    settings = settings,
+                    reason = "Global rate-limit cooldown active (${remMs / 1000L}s remaining).",
+                    progressListener = progressListener
+                )
+                return null
+            }
+
+            try {
+                val res = executeLlmTurn(
+                    taskId = currentTask.id,
+                    phase = phase,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    request = request,
+                    onRetryStatus = { reason ->
+                        currentTask = currentTask.copy(status = TaskStatus.RETRYING)
+                        taskRepository.updateTask(currentTask)
+                        taskRepository.logEvent(currentTask.id, "RETRY", "Retrying API request", reason)
+                    }
+                )
+                return currentTask to res
+            } catch (e: LlmException) {
+                if (checkControlSignal(currentTask.id) == TaskStatus.CANCELLED) {
+                    markCancelled(currentTask, conversation, progressListener)
+                    return null
+                }
+                if (checkControlSignal(currentTask.id) == TaskStatus.PAUSED) {
+                    pauseTask(currentTask, conversation, "Paused by user", progressListener)
+                    return null
+                }
+
+                val isRateLimit = e is LlmException.RateLimitError
+                val isNetOrTimeout = e is LlmException.NetworkError || e is LlmException.TimeoutError
+                val isUnauth = e is LlmException.UnauthorizedError
+                val isCtx = e is LlmException.ContextLengthError
+                val statusCode = (e as? LlmException.ApiError)?.statusCode ?: if (isRateLimit) 429 else null
+
+                val cooldownFrom429 = if (isRateLimit) {
+                    rateLimitCoordinator?.recordRateLimitHit(forceCooldown = true) ?: 15_000L
+                } else {
+                    null
+                }
+
+                val decision = recoveryEngine.evaluateAndRecord(
+                    signal = FailureSignal.ApiFailure(
+                        taskId = currentTask.id,
+                        phase = phase.name,
+                        throwable = e,
+                        statusCode = statusCode,
+                        isRateLimit = isRateLimit,
+                        isNetworkOrTimeout = isNetOrTimeout,
+                        isContextLength = isCtx,
+                        isUnauthorized = isUnauth
+                    ),
+                    replanCount = currentTask.replanCount,
+                    maxReplans = currentTask.maxReplans,
+                    hasCheckpoint = taskRepository.getLatestCheckpoint(currentTask.id) != null,
+                    globalRateLimitCooldownMs = cooldownFrom429
+                )
+
+                currentTask = currentTask.copy(usedRetries = currentTask.usedRetries + 1)
+                taskRepository.logEvent(
+                    taskId = currentTask.id,
+                    eventType = "RECOVERY",
+                    title = "API recovery: ${decision.failureType.name} -> ${decision.strategy.name}",
+                    detail = decision.outcome
+                )
+
+                if (decision.suspendForRateLimit) {
+                    suspendForRateLimit(
+                        task = currentTask,
+                        conversation = conversation,
+                        cooldownMs = decision.waitMs.coerceAtLeast(1_000L),
+                        settings = settings,
+                        reason = decision.userPrompt ?: e.message ?: "Rate limited (HTTP 429)",
+                        progressListener = progressListener
+                    )
+                    return null
+                }
+
+                if (decision.shouldPause) {
+                    val prompt = logger.redact(decision.userPrompt ?: e.message ?: "API unavailable")
+                    notificationSink.showAttentionNotification(
+                        taskId = currentTask.id,
+                        title = "NEMO AI Paused Safely",
+                        message = prompt,
+                        withApproveDenyActions = false
+                    )
+                    pauseTask(currentTask, conversation, prompt, progressListener)
+                    return null
+                }
+
+                if (!checkBudget(currentTask, conversation, progressListener)) {
+                    return null
+                }
+
+                if (decision.waitMs > 0L) {
+                    delay(decision.waitMs)
+                }
+                if (decision.strategy == RecoveryStrategy.REPLAN) {
+                    currentTask = currentTask.copy(replanCount = currentTask.replanCount + 1)
+                }
+            }
         }
     }
 
@@ -669,6 +1002,7 @@ class AgentEngine(
                         statusBanner = null,
                         isStreaming = true
                     )
+                    stuckWatchdog?.markProgress(taskId)
                 }
                 is LlmStreamEvent.ToolCallDelta -> {
                     event.name?.let { toolName ->
@@ -679,6 +1013,7 @@ class AgentEngine(
                             isStreaming = true
                         )
                     }
+                    stuckWatchdog?.markProgress(taskId)
                 }
                 is LlmStreamEvent.Retrying -> {
                     onRetryStatus(event.reason)
@@ -696,6 +1031,91 @@ class AgentEngine(
         }
 
         return finalResult ?: throw LlmException.ApiError(-1, "Stream ended without completion event.")
+    }
+
+    private suspend fun recordUsage(
+        task: AgentTask,
+        promptTokens: Int,
+        completionTokens: Int,
+        totalTokens: Int
+    ) {
+        usageRepository?.recordUsage(
+            taskId = task.id,
+            taskGoalSnapshot = task.goal,
+            modelId = task.modelId,
+            requests = 1,
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            totalTokens = totalTokens,
+            timestamp = nowMs()
+        )
+    }
+
+    private suspend fun suspendForRateLimit(
+        task: AgentTask,
+        conversation: List<ChatMessageDto>,
+        cooldownMs: Long,
+        settings: ProviderSettings,
+        reason: String,
+        progressListener: TaskProgressListener?
+    ) {
+        val resumeAt = nowMs() + cooldownMs
+        val serializedConv = json.encodeToString(conversation)
+        val updated = task.copy(
+            status = TaskStatus.PAUSED,
+            currentPhase = StepPhase.SAVE,
+            rateLimitResumeAtMs = resumeAt,
+            conversationJson = serializedConv,
+            errorMessage = reason
+        )
+        taskRepository.updateTask(updated)
+        taskRepository.logEvent(
+            taskId = task.id,
+            eventType = "RATE_LIMIT",
+            title = "Suspended for rate-limit cooldown",
+            detail = if (settings.autoResumeRateLimited) {
+                "$reason Auto-resume scheduled via WorkManager."
+            } else {
+                "$reason Auto-resume disabled in Settings."
+            }
+        )
+        taskRepository.saveCheckpoint(
+            taskId = task.id,
+            stepIndex = updated.currentStepIndex,
+            phase = StepPhase.SAVE,
+            summary = reason,
+            conversationJson = serializedConv,
+            usedRequests = updated.usedRequests,
+            usedTokens = updated.usedTokens,
+            elapsedDurationMs = updated.elapsedDurationMs
+        )
+        notificationSink.showAttentionNotification(
+            taskId = task.id,
+            title = "NEMO AI Rate-Limit Cooldown",
+            message = reason,
+            withApproveDenyActions = false
+        )
+        if (settings.autoResumeRateLimited) {
+            rateLimitResumeScheduler?.scheduleResume(task.id, cooldownMs)
+        }
+        progressListener?.onProgressChanged(updated, StepPhase.SAVE, reason)
+        clearStreamingState()
+    }
+
+    private suspend fun pauseForAttention(
+        task: AgentTask,
+        conversation: List<ChatMessageDto>,
+        prompt: String,
+        progressListener: TaskProgressListener?
+    ) {
+        notificationSink.showAttentionNotification(
+            taskId = task.id,
+            title = "NEMO AI Needs Attention",
+            message = prompt,
+            withApproveDenyActions = false
+        )
+        pauseTask(task, conversation, prompt, progressListener)
+        clearStreamingState()
     }
 
     private suspend fun saveLoopCheckpoint(
@@ -741,36 +1161,32 @@ class AgentEngine(
         }
     }
 
-    private suspend fun checkBudgetBeforeRequest(
-        task: AgentTask,
-        conversation: List<ChatMessageDto>,
-        progressListener: TaskProgressListener?
-    ): Boolean = evaluateBudgets(task, conversation, progressListener)
-
-    private suspend fun checkBudgetAfterRequest(
-        task: AgentTask,
-        conversation: List<ChatMessageDto>,
-        progressListener: TaskProgressListener?
-    ): Boolean = evaluateBudgets(task, conversation, progressListener)
-
-    private suspend fun evaluateBudgets(
+    private suspend fun checkBudget(
         task: AgentTask,
         conversation: List<ChatMessageDto>,
         progressListener: TaskProgressListener?
     ): Boolean {
         val reason = when {
             task.usedRequests >= task.maxRequests ->
-                "Request budget reached (${task.usedRequests}/${task.maxRequests} requests)."
+                "Request budget reached (${task.usedRequests}/${task.maxRequests} requests). Raise budget to continue."
             task.usedTokens >= task.maxTokens ->
-                "Token budget reached (${task.usedTokens}/${task.maxTokens} tokens)."
+                "Token budget reached (${task.usedTokens}/${task.maxTokens} tokens). Raise budget to continue."
             task.elapsedDurationMs >= task.maxDurationMs ->
-                "Duration budget reached (${task.elapsedDurationMs / 1000}s/${task.maxDurationMs / 1000}s)."
+                "Duration budget reached (${task.elapsedDurationMs / 1000}s/${task.maxDurationMs / 1000}s). Raise budget to continue."
+            task.usedRetries >= task.maxRetries ->
+                "Retry budget reached (${task.usedRetries}/${task.maxRetries} retries). Raise budget to continue."
             else -> null
         } ?: return true
 
+        val updated = task.copy(budgetPauseReason = reason)
         taskRepository.logEvent(task.id, "BUDGET", "Budget reached — task paused", reason)
-        notificationSink.showAlertNotification(task.id, "NEMO AI Budget Reached", reason)
-        pauseTask(task, conversation, reason, progressListener)
+        notificationSink.showResultNotification(
+            taskId = task.id,
+            title = "NEMO AI Budget Reached",
+            message = reason,
+            isSuccess = false
+        )
+        pauseTask(updated, conversation, reason, progressListener)
         return false
     }
 
@@ -833,8 +1249,18 @@ class AgentEngine(
         )
         taskRepository.updateTask(updated)
         taskRepository.logEvent(task.id, "ERROR", "Task failed", safeMsg)
-        notificationSink.showAlertNotification(task.id, "NEMO AI Task Failed", safeMsg)
+        notificationSink.showResultNotification(
+            taskId = task.id,
+            title = "NEMO AI Task Failed",
+            message = safeMsg,
+            isSuccess = false
+        )
         progressListener?.onProgressChanged(updated, updated.currentPhase, safeMsg)
+    }
+
+    private fun parseConversation(rawJson: String): List<ChatMessageDto> {
+        if (rawJson.isBlank() || rawJson == "[]") return emptyList()
+        return runCatching { json.decodeFromString<List<ChatMessageDto>>(rawJson) }.getOrDefault(emptyList())
     }
 
     private fun clearStreamingState() {

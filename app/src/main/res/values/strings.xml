@@ -1,9 +1,20 @@
 <resources>
     <string name="app_name">NEMO AI</string>
     <string name="notification_channel_active_name">Active Agent Tasks</string>
-    <string name="notification_channel_active_desc">Persistent status and controls for running NEMO AI tasks</string>
-    <string name="notification_channel_alerts_name">Agent Alerts &amp; Confirmations</string>
-    <string name="notification_channel_alerts_desc">Notifications triggered by agent tools, budgets, and confirmation requests</string>
+    <string name="notification_channel_active_desc">Ongoing status and controls for running NEMO AI tasks</string>
+    <string name="notification_channel_attention_name">Needs Attention</string>
+    <string name="notification_channel_attention_desc">Urgent confirmation requests, missing permissions, and login prompts</string>
+    <string name="notification_channel_results_name">Task Completed &amp; Failed</string>
+    <string name="notification_channel_results_desc">Completion summaries and failure alerts for NEMO AI tasks</string>
+    <string name="notification_channel_monitoring_name">Session Monitoring Alerts</string>
+    <string name="notification_channel_monitoring_desc">Disconnect, crash, and unsaved-work alerts from Website Session Manager</string>
     <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
     <string name="action_stop">Stop</string>
+    <string name="action_open_task">Open Task</string>
+    <string name="action_approve">Approve</string>
+    <string name="action_deny">Deny</string>
+    <string name="action_emergency_stop">Emergency Stop</string>
+    <string name="accessibility_service_label">NEMO AI Screen Assistant</string>
+    <string name="accessibility_service_description">Allows NEMO AI to inspect visible UI controls (masking password fields) and perform user-authorized clicks, text entry, scrolling, and back navigation.</string>
 </resources>

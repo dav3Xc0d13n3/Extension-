@@ -21,6 +21,9 @@ interface AgentTaskDao {
     @Query("SELECT * FROM agent_tasks WHERE status IN ('CREATED', 'PLANNING', 'RUNNING', 'RETRYING') ORDER BY updatedAt DESC")
     suspend fun getActiveTasks(): List<AgentTask>
 
+    @Query("SELECT * FROM agent_tasks WHERE rateLimitResumeAtMs IS NOT NULL AND status IN ('PAUSED', 'RETRYING') ORDER BY rateLimitResumeAtMs ASC")
+    suspend fun getRateLimitedTasks(): List<AgentTask>
+
     @Query("SELECT * FROM agent_tasks WHERE status IN ('CREATED', 'PLANNING', 'RUNNING', 'WAITING_FOR_USER', 'RETRYING', 'PAUSED') ORDER BY updatedAt DESC")
     fun observeOpenTasks(): Flow<List<AgentTask>>
 
@@ -35,6 +38,9 @@ interface AgentTaskDao {
 
     @Query("DELETE FROM agent_tasks WHERE id = :taskId")
     suspend fun deleteTaskById(taskId: Long)
+
+    @Query("DELETE FROM agent_tasks WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')")
+    suspend fun deleteAllHistoryTasks()
 }
 
 @Dao
@@ -81,3 +87,100 @@ interface TaskEventDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertEvent(event: TaskEvent): Long
 }
+
+@Dao
+interface BrowserSessionDao {
+    @Query("SELECT * FROM browser_sessions ORDER BY updatedAt DESC")
+    fun observeAllSessions(): Flow<List<BrowserSession>>
+
+    @Query("SELECT * FROM browser_sessions WHERE status IN ('MONITORING', 'WAITING_FOR_USER') ORDER BY updatedAt DESC")
+    fun observeActiveSessions(): Flow<List<BrowserSession>>
+
+    @Query("SELECT * FROM browser_sessions WHERE status IN ('MONITORING', 'WAITING_FOR_USER') ORDER BY updatedAt DESC")
+    suspend fun getActiveSessions(): List<BrowserSession>
+
+    @Query("SELECT * FROM browser_sessions WHERE id = :sessionId")
+    fun observeSession(sessionId: Long): Flow<BrowserSession?>
+
+    @Query("SELECT * FROM browser_sessions WHERE id = :sessionId")
+    suspend fun getSessionById(sessionId: Long): BrowserSession?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSession(session: BrowserSession): Long
+
+    @Update
+    suspend fun updateSession(session: BrowserSession)
+
+    @Query("DELETE FROM browser_sessions WHERE id = :sessionId")
+    suspend fun deleteSessionById(sessionId: Long)
+}
+
+@Dao
+interface RecoveryEventDao {
+    @Query("SELECT * FROM recovery_events WHERE taskId = :taskId ORDER BY timestamp DESC, id DESC LIMIT 30")
+    fun observeForTask(taskId: Long): Flow<List<RecoveryEvent>>
+
+    @Query("SELECT * FROM recovery_events WHERE taskId = :taskId ORDER BY timestamp DESC, id DESC")
+    suspend fun getForTask(taskId: Long): List<RecoveryEvent>
+
+    @Query("SELECT * FROM recovery_events ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    fun observeRecent(limit: Int = 50): Flow<List<RecoveryEvent>>
+
+    @Query("SELECT * FROM recovery_events ORDER BY timestamp DESC, id DESC LIMIT :limit")
+    suspend fun getRecent(limit: Int = 50): List<RecoveryEvent>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(event: RecoveryEvent): Long
+
+    @Query("DELETE FROM recovery_events")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface UsageRecordDao {
+    @Query("SELECT * FROM usage_records ORDER BY timestamp DESC, id DESC")
+    fun observeAll(): Flow<List<UsageRecord>>
+
+    @Query("SELECT * FROM usage_records WHERE taskId = :taskId ORDER BY timestamp DESC")
+    fun observeForTask(taskId: Long): Flow<List<UsageRecord>>
+
+    @Query("SELECT * FROM usage_records ORDER BY timestamp DESC, id DESC")
+    suspend fun getAll(): List<UsageRecord>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(record: UsageRecord): Long
+
+    @Query("DELETE FROM usage_records")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PairedDeviceDao {
+    @Query("SELECT * FROM paired_devices ORDER BY lastSeenAt DESC")
+    fun observeAll(): Flow<List<PairedDevice>>
+
+    @Query("SELECT * FROM paired_devices WHERE isRevoked = 0 ORDER BY lastSeenAt DESC")
+    suspend fun getActive(): List<PairedDevice>
+
+    @Query("SELECT * FROM paired_devices WHERE id = :deviceId")
+    suspend fun getById(deviceId: String): PairedDevice?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(device: PairedDevice)
+
+    @Query("UPDATE paired_devices SET scopesJson = :scopesJson WHERE id = :deviceId")
+    suspend fun updateScopes(deviceId: String, scopesJson: String)
+
+    @Query("UPDATE paired_devices SET lastSeenAt = :lastSeenAt, lastInboundCounter = :lastInboundCounter WHERE id = :deviceId")
+    suspend fun updateActivity(deviceId: String, lastSeenAt: Long, lastInboundCounter: Long)
+
+    @Query("UPDATE paired_devices SET isRevoked = 1 WHERE id = :deviceId")
+    suspend fun revoke(deviceId: String)
+
+    @Query("DELETE FROM paired_devices WHERE id = :deviceId")
+    suspend fun deleteById(deviceId: String)
+
+    @Query("DELETE FROM paired_devices")
+    suspend fun deleteAll()
+}
+

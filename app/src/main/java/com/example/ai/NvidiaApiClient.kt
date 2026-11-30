@@ -34,12 +34,19 @@ class NvidiaOpenAiClient(
         explicitNulls = false
     },
     private val retryPolicy: RetryPolicy = RetryPolicy(),
-    private val logger: SafeLogger
+    private val logger: SafeLogger,
+    private val rateLimitCoordinator: GlobalRateLimitCoordinator? = null
 ) : LlmClient {
 
     override suspend fun fetchModels(baseUrl: String, apiKey: String): Result<List<ModelInfo>> {
         if (apiKey.isBlank()) {
             return Result.failure(LlmException.UnauthorizedError("API key is empty. Enter your NVIDIA API key in Settings."))
+        }
+        if (rateLimitCoordinator?.isInCooldown() == true) {
+            val remSec = (rateLimitCoordinator.remainingCooldownMs() / 1000L).coerceAtLeast(1L)
+            return Result.failure(
+                LlmException.RateLimitError("Global rate-limit cooldown active (${remSec}s remaining).")
+            )
         }
         val cleanBase = baseUrl.trim().trimEnd('/')
         val url = "$cleanBase/models"
@@ -63,39 +70,48 @@ class NvidiaOpenAiClient(
                         val models = parsed.data
                             .filter { it.id.isNotBlank() }
                             .sortedBy { it.id }
+                        rateLimitCoordinator?.recordSuccess()
                         logger.i(TAG, "Fetched ${models.size} models from $cleanBase")
                         return Result.success(models)
                     }
-                    if (response.code == 429 && attempt < retryPolicy.maxRetries) {
+                    if (response.code == 429) {
                         val retryAfter = response.header("Retry-After")
-                        val delayMs = retryPolicy.waitForRetry(attempt, retryAfter)
-                        logger.w(TAG, "429 rate limited on /models; retry ${attempt + 1}/${retryPolicy.maxRetries} after ${delayMs}ms")
-                        attempt++
-                        continue
+                        val retryAfterMs = retryPolicy.parseRetryAfterMs(retryAfter)
+                        rateLimitCoordinator?.recordRateLimitHit(retryAfterMs, forceCooldown = attempt >= retryPolicy.maxRetries)
+                        if (attempt < retryPolicy.maxRetries && rateLimitCoordinator?.isInCooldown() != true) {
+                            val delayMs = retryPolicy.waitForRetry(attempt, retryAfter)
+                            logger.w(TAG, "429 rate limited on /models; retry ${attempt + 1}/${retryPolicy.maxRetries} after ${delayMs}ms")
+                            attempt++
+                            continue
+                        }
                     }
-                    return Result.failure(mapHttpError(response.code, bodyStr))
+                    val mapped = mapHttpError(response.code, bodyStr)
+                    if (mapped !is LlmException.RateLimitError && response.code >= 500) {
+                        rateLimitCoordinator?.recordUnavailable(mapped.message ?: "Provider HTTP ${response.code}")
+                    }
+                    return Result.failure(mapped)
                 }
             } catch (e: SocketTimeoutException) {
-                return Result.failure(
-                    LlmException.TimeoutError(
-                        "Connection timed out while contacting $cleanBase/models. Check network or base URL.",
-                        e
-                    )
+                val err = LlmException.TimeoutError(
+                    "Connection timed out while contacting $cleanBase/models. Check network or base URL.",
+                    e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Timeout")
+                return Result.failure(err)
             } catch (e: UnknownHostException) {
-                return Result.failure(
-                    LlmException.NetworkError(
-                        "Cannot resolve host for $cleanBase. Verify your internet connection and Base URL.",
-                        e
-                    )
+                val err = LlmException.NetworkError(
+                    "Cannot resolve host for $cleanBase. Verify your internet connection and Base URL.",
+                    e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Host unreachable")
+                return Result.failure(err)
             } catch (e: IOException) {
-                return Result.failure(
-                    LlmException.NetworkError(
-                        "Network error contacting provider: ${logger.redact(e.message ?: "I/O error")}",
-                        e
-                    )
+                val err = LlmException.NetworkError(
+                    "Network error contacting provider: ${logger.redact(e.message ?: "I/O error")}",
+                    e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Network error")
+                return Result.failure(err)
             } catch (e: Exception) {
                 return Result.failure(
                     LlmException.ApiError(
@@ -114,6 +130,10 @@ class NvidiaOpenAiClient(
     ): Flow<LlmStreamEvent> = flow {
         if (apiKey.isBlank()) {
             throw LlmException.UnauthorizedError("NVIDIA API key is missing. Configure it in Settings.")
+        }
+        if (rateLimitCoordinator?.isInCooldown() == true) {
+            val remSec = (rateLimitCoordinator.remainingCooldownMs() / 1000L).coerceAtLeast(1L)
+            throw LlmException.RateLimitError("Global rate-limit cooldown active (${remSec}s remaining).")
         }
         logger.registerSecret(apiKey)
 
@@ -135,44 +155,61 @@ class NvidiaOpenAiClient(
             val response: Response = try {
                 okHttpClient.newCall(httpRequest).execute()
             } catch (e: SocketTimeoutException) {
-                throw LlmException.TimeoutError(
+                val err = LlmException.TimeoutError(
                     "Request timed out waiting for NVIDIA API response. You can resume from the last checkpoint.",
                     e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Timeout")
+                throw err
             } catch (e: UnknownHostException) {
-                throw LlmException.NetworkError(
+                val err = LlmException.NetworkError(
                     "Cannot reach $cleanBase. Check your internet connection or Base URL.",
                     e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Unreachable")
+                throw err
             } catch (e: IOException) {
-                throw LlmException.NetworkError(
+                val err = LlmException.NetworkError(
                     "Network failure: ${logger.redact(e.message ?: "I/O error")}",
                     e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Network failure")
+                throw err
             }
 
             try {
                 if (!response.isSuccessful) {
                     val errorBody = response.body?.string().orEmpty()
-                    if (response.code == 429 && attempt < retryPolicy.maxRetries) {
+                    if (response.code == 429) {
                         val retryAfter = response.header("Retry-After")
-                        val delayMs = retryPolicy.computeDelayMs(attempt, retryAfter)
-                        val reason = "Rate limited (HTTP 429). Retrying (${attempt + 1}/${retryPolicy.maxRetries}) in ${delayMs}ms"
-                        logger.w(TAG, reason)
-                        emit(
-                            LlmStreamEvent.Retrying(
-                                attempt = attempt + 1,
-                                maxRetries = retryPolicy.maxRetries,
-                                delayMs = delayMs,
-                                reason = reason
+                        val retryAfterMs = retryPolicy.parseRetryAfterMs(retryAfter)
+                        val cooldownActivatedMs = rateLimitCoordinator?.recordRateLimitHit(
+                            retryAfterMs = retryAfterMs,
+                            forceCooldown = attempt >= retryPolicy.maxRetries
+                        ) ?: 0L
+                        if (cooldownActivatedMs == 0L && attempt < retryPolicy.maxRetries) {
+                            val delayMs = retryPolicy.computeDelayMs(attempt, retryAfter)
+                            val reason = "Rate limited (HTTP 429). Retrying (${attempt + 1}/${retryPolicy.maxRetries}) in ${delayMs}ms"
+                            logger.w(TAG, reason)
+                            emit(
+                                LlmStreamEvent.Retrying(
+                                    attempt = attempt + 1,
+                                    maxRetries = retryPolicy.maxRetries,
+                                    delayMs = delayMs,
+                                    reason = reason
+                                )
                             )
-                        )
-                        response.close()
-                        retryPolicy.waitForRetry(attempt, retryAfter)
-                        attempt++
-                        continue
+                            response.close()
+                            retryPolicy.waitForRetry(attempt, retryAfter)
+                            attempt++
+                            continue
+                        }
                     }
-                    throw mapHttpError(response.code, errorBody)
+                    val mapped = mapHttpError(response.code, errorBody)
+                    if (response.code >= 500) {
+                        rateLimitCoordinator?.recordUnavailable(mapped.message ?: "Provider HTTP ${response.code}")
+                    }
+                    throw mapped
                 }
 
                 val contentType = response.header("Content-Type").orEmpty()
@@ -195,6 +232,7 @@ class NvidiaOpenAiClient(
                     val promptTokens = usage?.promptTokens ?: estimateTokens(payload)
                     val completionTokens = usage?.completionTokens ?: estimateTokens(text)
                     val totalTokens = usage?.totalTokens ?: (promptTokens + completionTokens)
+                    rateLimitCoordinator?.recordSuccess()
                     emit(
                         LlmStreamEvent.Completed(
                             ChatCompletionResult(
@@ -258,6 +296,7 @@ class NvidiaOpenAiClient(
                 )
                 val totalTokens = usageDto?.totalTokens ?: (promptTokens + completionTokens)
 
+                rateLimitCoordinator?.recordSuccess()
                 emit(
                     LlmStreamEvent.Completed(
                         ChatCompletionResult(
@@ -272,10 +311,12 @@ class NvidiaOpenAiClient(
                 )
                 return@flow
             } catch (e: SocketTimeoutException) {
-                throw LlmException.TimeoutError(
+                val err = LlmException.TimeoutError(
                     "Stream timed out while reading response from NVIDIA API.",
                     e
                 )
+                rateLimitCoordinator?.recordUnavailable(err.message ?: "Stream timeout")
+                throw err
             } finally {
                 response.close()
             }

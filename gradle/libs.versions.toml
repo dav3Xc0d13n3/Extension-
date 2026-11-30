@@ -43,6 +43,7 @@ googleid = "1.1.1"
 kotlinxSerializationJson = "1.8.0"
 securityCrypto = "1.0.0"
 mockwebserver = "4.10.0"
+workRuntime = "2.10.0"
 
 
 [libraries]
@@ -100,6 +101,8 @@ googleid = { group = "com.google.android.libraries.identity.googleid", name = "g
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 androidx-security-crypto = { group = "androidx.security", name = "security-crypto", version.ref = "securityCrypto" }
 mockwebserver = { group = "com.squareup.okhttp3", name = "mockwebserver", version.ref = "mockwebserver" }
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workRuntime" }
+androidx-work-testing = { group = "androidx.work", name = "work-testing", version.ref = "workRuntime" }
 
 
 [plugins]

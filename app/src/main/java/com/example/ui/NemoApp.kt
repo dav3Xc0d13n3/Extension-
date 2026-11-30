@@ -12,14 +12,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Analytics
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Checklist
-import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Checklist
-import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Badge
@@ -36,6 +42,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -49,24 +58,36 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.ui.components.ConfirmationModalBottomSheet
+import com.example.ui.screens.AboutDiagnosticsScreen
+import com.example.ui.screens.AccessibilitySetupScreen
 import com.example.ui.screens.AgentScreen
+import com.example.ui.screens.BatterySettingsScreen
+import com.example.ui.screens.CompanionScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.SessionsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TasksScreen
+import com.example.ui.screens.UsageScreen
 import com.example.ui.theme.CharcoalBase
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.DeepObsidian
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.TextMuted
-import com.example.ui.theme.TextPrimary
 import kotlinx.serialization.Serializable
 
 @Serializable object HomeRoute
 @Serializable object AgentRoute
 @Serializable object TasksRoute
+@Serializable object SessionsRoute
 @Serializable object HistoryRoute
 @Serializable object SettingsRoute
+@Serializable object AccessibilitySetupRoute
+@Serializable object BatterySettingsRoute
+@Serializable object UsageRoute
+@Serializable object AboutDiagnosticsRoute
+@Serializable object CompanionRoute
 
 private data class NavTab(
     val label: String,
@@ -76,18 +97,25 @@ private data class NavTab(
     val testTag: String
 )
 
-private val NAV_TABS = listOf(
+private val COMPACT_NAV_TABS = listOf(
     NavTab("Home", HomeRoute, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
     NavTab("Agent", AgentRoute, Icons.Rounded.Terminal, Icons.Outlined.Terminal, "nav_agent"),
     NavTab("Tasks", TasksRoute, Icons.Rounded.Checklist, Icons.Outlined.Checklist, "nav_tasks"),
-    NavTab("History", HistoryRoute, Icons.Rounded.History, Icons.Outlined.History, "nav_history"),
+    NavTab("Sessions", SessionsRoute, Icons.Rounded.Language, Icons.Outlined.Language, "nav_sessions"),
     NavTab("Settings", SettingsRoute, Icons.Rounded.Settings, Icons.Outlined.Settings, "nav_settings")
+)
+
+private val RAIL_NAV_TABS = COMPACT_NAV_TABS + listOf(
+    NavTab("Companion", CompanionRoute, Icons.Rounded.Extension, Icons.Outlined.Extension, "nav_companion"),
+    NavTab("Usage", UsageRoute, Icons.Rounded.Analytics, Icons.Outlined.Analytics, "nav_usage"),
+    NavTab("Diag", AboutDiagnosticsRoute, Icons.Rounded.BugReport, Icons.Outlined.BugReport, "nav_diagnostics")
 )
 
 @Composable
 fun NemoApp(
     viewModel: NemoViewModel,
-    initialTaskId: Long? = null
+    initialTaskId: Long? = null,
+    initialOpenSessions: Boolean = false
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
@@ -96,18 +124,69 @@ fun NemoApp(
     val allTasks by viewModel.allTasks.collectAsStateWithLifecycle()
     val openTasks by viewModel.openTasks.collectAsStateWithLifecycle()
     val historyTasks by viewModel.historyTasks.collectAsStateWithLifecycle()
+    val pendingConfirmationTask by viewModel.pendingConfirmationTask.collectAsStateWithLifecycle()
     val selectedTask by viewModel.selectedTask.collectAsStateWithLifecycle()
     val selectedSteps by viewModel.selectedSteps.collectAsStateWithLifecycle()
     val selectedEvents by viewModel.selectedEvents.collectAsStateWithLifecycle()
+    val selectedRecoveryEvents by viewModel.selectedRecoveryEvents.collectAsStateWithLifecycle()
+    val recentRecoveryEvents by viewModel.recentRecoveryEvents.collectAsStateWithLifecycle()
+    val dailyUsageSummaries by viewModel.dailyUsageSummaries.collectAsStateWithLifecycle()
+    val taskUsageSummaries by viewModel.taskUsageSummaries.collectAsStateWithLifecycle()
+    val recentLogs by viewModel.recentLogs.collectAsStateWithLifecycle()
     val streamingState by viewModel.streamingState.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+    val apiHealthState by viewModel.apiHealthState.collectAsStateWithLifecycle()
     val homeFeedback by viewModel.homeFeedback.collectAsStateWithLifecycle()
+    val securityFeedback by viewModel.securityFeedback.collectAsStateWithLifecycle()
+    val allSessions by viewModel.allSessions.collectAsStateWithLifecycle()
+    val activeSessions by viewModel.activeSessions.collectAsStateWithLifecycle()
+    val isAccessibilityEnabled by viewModel.isAccessibilityEnabled.collectAsStateWithLifecycle()
+    val isNetworkAvailable by viewModel.isNetworkAvailable.collectAsStateWithLifecycle()
+    val browserLiveState by viewModel.browserLiveState.collectAsStateWithLifecycle()
+    val hasAnyActiveWork by viewModel.hasAnyActiveWork.collectAsStateWithLifecycle()
+    val voiceInputState by viewModel.voiceInputState.collectAsStateWithLifecycle()
+    val isTtsSpeaking by viewModel.isTtsSpeaking.collectAsStateWithLifecycle()
+    val companionStatus by viewModel.companionStatus.collectAsStateWithLifecycle()
+    val activePairingChallenge by viewModel.activePairingChallenge.collectAsStateWithLifecycle()
+    val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
+    val latestCompanionPageContext by viewModel.latestCompanionPageContext.collectAsStateWithLifecycle()
+
+    var dismissedSheetTaskId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(pendingConfirmationTask?.id) {
+        if (pendingConfirmationTask == null) {
+            dismissedSheetTaskId = null
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    var pendingVoiceCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val callback = pendingVoiceCallback
+        pendingVoiceCallback = null
+        if (granted && callback != null) {
+            viewModel.startVoiceInput(callback)
+        } else if (!granted) {
+            viewModel.onMicPermissionDenied()
+        }
+    }
+
+    val requestVoiceInput: ((String) -> Unit) -> Unit = { onTranscript ->
+        viewModel.stopSpeaking()
+        if (viewModel.hasRecordAudioPermission()) {
+            viewModel.startVoiceInput(onTranscript)
+        } else {
+            pendingVoiceCallback = onTranscript
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
     LaunchedEffect(Unit) {
+        viewModel.refreshAccessibilityStatus()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -128,6 +207,14 @@ fun NemoApp(
         }
     }
 
+    LaunchedEffect(initialOpenSessions) {
+        if (initialOpenSessions) {
+            navController.navigate(SessionsRoute) {
+                launchSingleTop = true
+            }
+        }
+    }
+
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
 
@@ -141,6 +228,16 @@ fun NemoApp(
         }
     }
 
+    val confirmationTask = pendingConfirmationTask
+    if (confirmationTask != null && dismissedSheetTaskId != confirmationTask.id) {
+        ConfirmationModalBottomSheet(
+            task = confirmationTask,
+            onApprove = { viewModel.submitConfirmation(confirmationTask.id, true) },
+            onDeny = { viewModel.submitConfirmation(confirmationTask.id, false) },
+            onDismiss = { dismissedSheetTaskId = confirmationTask.id }
+        )
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
@@ -150,7 +247,7 @@ fun NemoApp(
             bottomBar = {
                 if (!useRail) {
                     NavigationBar(containerColor = CharcoalBase) {
-                        NAV_TABS.forEach { tab ->
+                        COMPACT_NAV_TABS.forEach { tab ->
                             val selected = currentDestination?.hasRoute(tab.route::class) == true
                             NavigationBarItem(
                                 selected = selected,
@@ -158,12 +255,18 @@ fun NemoApp(
                                 modifier = Modifier.testTag(tab.testTag),
                                 icon = {
                                     val icon = if (selected) tab.selectedIcon else tab.unselectedIcon
-                                    if (tab.route is TasksRoute && openTasks.isNotEmpty()) {
-                                        BadgedBox(badge = { Badge { Text("${openTasks.size}") } }) {
-                                            Icon(icon, contentDescription = tab.label)
+                                    when {
+                                        tab.route is TasksRoute && openTasks.isNotEmpty() -> {
+                                            BadgedBox(badge = { Badge { Text("${openTasks.size}") } }) {
+                                                Icon(icon, contentDescription = tab.label)
+                                            }
                                         }
-                                    } else {
-                                        Icon(icon, contentDescription = tab.label)
+                                        tab.route is SessionsRoute && activeSessions.isNotEmpty() -> {
+                                            BadgedBox(badge = { Badge { Text("${activeSessions.size}") } }) {
+                                                Icon(icon, contentDescription = tab.label)
+                                            }
+                                        }
+                                        else -> Icon(icon, contentDescription = tab.label)
                                     }
                                 },
                                 label = { Text(tab.label, maxLines = 1) },
@@ -187,7 +290,7 @@ fun NemoApp(
             ) {
                 if (useRail) {
                     NavigationRail(containerColor = CharcoalBase) {
-                        NAV_TABS.forEach { tab ->
+                        RAIL_NAV_TABS.forEach { tab ->
                             val selected = currentDestination?.hasRoute(tab.route::class) == true
                             NavigationRailItem(
                                 selected = selected,
@@ -219,18 +322,37 @@ fun NemoApp(
                         HomeScreen(
                             settings = settings,
                             openTasks = openTasks,
+                            activeSessions = activeSessions,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            isNetworkAvailable = isNetworkAvailable,
+                            apiHealthState = apiHealthState,
+                            hasAnyActiveWork = hasAnyActiveWork,
                             feedbackMessage = homeFeedback,
+                            voiceInputState = voiceInputState,
+                            isTtsSpeaking = isTtsSpeaking,
                             onLaunchTask = { goal, maxReq, maxTok, maxDur ->
                                 viewModel.launchTask(goal, maxReq, maxTok, maxDur) {
                                     navigateTab(AgentRoute)
                                 }
                             },
+                            onStartVoiceInput = requestVoiceInput,
+                            onStopVoiceInput = { viewModel.stopVoiceInput() },
+                            onStopSpeaking = { viewModel.stopSpeaking() },
+                            onClearVoiceError = { viewModel.clearVoiceError() },
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
                             onOpenSettings = { navigateTab(SettingsRoute) },
                             onOpenAgent = { id ->
                                 viewModel.selectTask(id)
                                 navigateTab(AgentRoute)
                             },
-                            onOpenTasks = { navigateTab(TasksRoute) }
+                            onOpenTasks = { navigateTab(TasksRoute) },
+                            onOpenSessions = { navigateTab(SessionsRoute) },
+                            onOpenAccessibilitySetup = { navController.navigate(AccessibilitySetupRoute) },
+                            onOpenBatterySettings = { navController.navigate(BatterySettingsRoute) },
+                            onOpenHistory = { navController.navigate(HistoryRoute) },
+                            onOpenUsage = { navController.navigate(UsageRoute) },
+                            onOpenDiagnostics = { navController.navigate(AboutDiagnosticsRoute) },
+                            onEmergencyStopAll = { viewModel.emergencyStopAll() }
                         )
                     }
                     composable<AgentRoute> {
@@ -239,26 +361,75 @@ fun NemoApp(
                             selectedTask = selectedTask,
                             steps = selectedSteps,
                             events = selectedEvents,
+                            recoveryEvents = selectedRecoveryEvents,
                             streamingState = streamingState,
+                            apiHealthState = apiHealthState,
+                            isNetworkAvailable = isNetworkAvailable,
+                            voiceEnabled = settings.voiceEnabled,
+                            voiceInputState = voiceInputState,
+                            isTtsSpeaking = isTtsSpeaking,
                             onSelectTask = { viewModel.selectTask(it) },
                             onPauseTask = { viewModel.pauseTask(it) },
                             onResumeTask = { viewModel.resumeTask(it) },
+                            onRaiseBudgetAndResume = { id, req, tok, dur, ret ->
+                                viewModel.raiseBudgetAndResume(id, req, tok, dur, ret)
+                            },
                             onStopTask = { viewModel.stopTask(it) },
-                            onConfirm = { id, approved -> viewModel.submitConfirmation(id, approved) }
+                            onConfirm = { id, approved -> viewModel.submitConfirmation(id, approved) },
+                            onLaunchVoiceGoal = { goal ->
+                                viewModel.launchTask(goal) { id ->
+                                    viewModel.selectTask(id)
+                                }
+                            },
+                            onStartVoiceInput = requestVoiceInput,
+                            onStopVoiceInput = { viewModel.stopVoiceInput() },
+                            onStopSpeaking = { viewModel.stopSpeaking() },
+                            onClearVoiceError = { viewModel.clearVoiceError() },
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
+                            onOpenSettings = { navigateTab(SettingsRoute) }
                         )
                     }
                     composable<TasksRoute> {
                         TasksScreen(
                             openTasks = openTasks,
+                            apiHealthState = apiHealthState,
+                            isNetworkAvailable = isNetworkAvailable,
                             onInspectTask = { id ->
                                 viewModel.selectTask(id)
                                 navigateTab(AgentRoute)
                             },
                             onPauseTask = { viewModel.pauseTask(it) },
                             onResumeTask = { viewModel.resumeTask(it) },
+                            onRaiseBudgetAndResume = { id, req, tok, dur, ret ->
+                                viewModel.raiseBudgetAndResume(id, req, tok, dur, ret)
+                            },
                             onStopTask = { viewModel.stopTask(it) },
                             onDeleteTask = { viewModel.deleteTask(it) },
-                            onConfirm = { id, approved -> viewModel.submitConfirmation(id, approved) }
+                            onConfirm = { id, approved -> viewModel.submitConfirmation(id, approved) },
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
+                            onOpenSettings = { navigateTab(SettingsRoute) },
+                            onOpenHistory = { navController.navigate(HistoryRoute) },
+                            onEmergencyStopAll = { viewModel.emergencyStopAll() }
+                        )
+                    }
+                    composable<SessionsRoute> {
+                        SessionsScreen(
+                            sessions = allSessions,
+                            defaultSettings = settings,
+                            isNetworkAvailable = isNetworkAvailable,
+                            browserLiveState = browserLiveState,
+                            browserController = viewModel.browserController,
+                            hasAnyActiveWork = hasAnyActiveWork,
+                            onSaveSession = { id, name, url, interval, attempts, retry, maxDur, notify, auto, preserve ->
+                                viewModel.saveSession(id, name, url, interval, attempts, retry, maxDur, notify, auto, preserve)
+                            },
+                            onStartSession = { viewModel.startSession(it) },
+                            onStopSession = { viewModel.stopSession(it) },
+                            onDeleteSession = { viewModel.deleteSession(it) },
+                            onRequestSafeReload = { viewModel.requestSafeReload(it) },
+                            onConfirmUnsafeReload = { id, allow -> viewModel.confirmUnsafeReload(id, allow) },
+                            onOpenControlledUrl = { viewModel.openControlledBrowserUrl(it) },
+                            onEmergencyStopAll = { viewModel.emergencyStopAll() }
                         )
                     }
                     composable<HistoryRoute> {
@@ -273,19 +444,128 @@ fun NemoApp(
                                     navigateTab(AgentRoute)
                                 }
                             },
-                            onDeleteTask = { viewModel.deleteTask(it) }
+                            onDeleteTask = { viewModel.deleteTask(it) },
+                            onClearHistory = { viewModel.clearTaskHistory() },
+                            onBack = { navController.popBackStack() }
                         )
                     }
                     composable<SettingsRoute> {
                         SettingsScreen(
                             settings = settings,
                             connectionTestState = connectionTestState,
+                            apiHealthState = apiHealthState,
+                            isNetworkAvailable = isNetworkAvailable,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            securityFeedback = securityFeedback,
+                            onClearSecurityFeedback = { viewModel.clearSecurityFeedback() },
                             onUpdateApiKey = { viewModel.updateApiKey(it) },
                             onUpdateBaseUrl = { viewModel.updateBaseUrl(it) },
                             onResetBaseUrl = { viewModel.resetBaseUrl() },
                             onSelectModel = { viewModel.selectModel(it) },
                             onTestConnection = { viewModel.testConnection() },
-                            onUpdateBudgets = { req, tok, dur -> viewModel.updateBudgets(req, tok, dur) }
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
+                            onUpdateBudgets = { req, tok, dur -> viewModel.updateBudgets(req, tok, dur) },
+                            onUpdateRecoveryAndEfficiency = { retries, replans, stuck, ctx, warn, autoRes ->
+                                viewModel.updateRecoveryAndEfficiencySettings(retries, replans, stuck, ctx, warn, autoRes)
+                            },
+                            onUpdateMonitoringDefaults = { interval, rec, delay, dur, notify, auto, preserve ->
+                                viewModel.updateMonitoringDefaults(interval, rec, delay, dur, notify, auto, preserve)
+                            },
+                            onUpdateVoiceSettings = { enabled, mode ->
+                                viewModel.updateVoiceSettings(enabled, mode)
+                            },
+                            onUpdateNotificationSettings = { enabled, att, comp, mon ->
+                                viewModel.updateNotificationSettings(enabled, att, comp, mon)
+                            },
+                            companionStatus = companionStatus,
+                            pairedDeviceCount = pairedDevices.count { !it.isRevoked },
+                            onUpdateCompanionSettings = { enabled, allowLan, port, hours ->
+                                viewModel.updateCompanionSettings(enabled, allowLan, port, hours)
+                            },
+                            onOpenCompanion = { navController.navigate(CompanionRoute) },
+                            onClearApiKey = { viewModel.clearApiKey() },
+                            onClearTaskHistory = { viewModel.clearTaskHistory() },
+                            onClearBrowserData = { viewModel.clearBrowserData() },
+                            onOpenAccessibilitySetup = { navController.navigate(AccessibilitySetupRoute) },
+                            onOpenBatterySettings = { navController.navigate(BatterySettingsRoute) },
+                            onOpenSessions = { navigateTab(SessionsRoute) },
+                            onOpenUsage = { navController.navigate(UsageRoute) },
+                            onOpenDiagnostics = { navController.navigate(AboutDiagnosticsRoute) }
+                        )
+                    }
+                    composable<CompanionRoute> {
+                        CompanionScreen(
+                            settings = settings,
+                            companionStatus = companionStatus,
+                            pairingChallenge = activePairingChallenge,
+                            pairedDevices = pairedDevices,
+                            latestPageContext = latestCompanionPageContext,
+                            onToggleEnabled = { enabled ->
+                                viewModel.updateCompanionSettings(
+                                    enabled,
+                                    settings.companionAllowLan,
+                                    settings.companionPort,
+                                    settings.companionSessionHours
+                                )
+                            },
+                            onToggleAllowLan = { allowLan ->
+                                viewModel.updateCompanionSettings(
+                                    settings.companionEnabled,
+                                    allowLan,
+                                    settings.companionPort,
+                                    settings.companionSessionHours
+                                )
+                            },
+                            onGeneratePairingCode = { viewModel.generateCompanionPairingCode() },
+                            onUpdateDeviceScopes = { id, scopes -> viewModel.updatePairedDeviceScopes(id, scopes) },
+                            onDisconnectDevice = { viewModel.disconnectPairedDevice(it) },
+                            onRevokeDevice = { viewModel.revokePairedDevice(it) },
+                            onDeleteDevice = { viewModel.deletePairedDevice(it) },
+                            onBack = if (!useRail) ({ navController.popBackStack() }) else null
+                        )
+                    }
+                    composable<UsageRoute> {
+                        UsageScreen(
+                            settings = settings,
+                            dailySummaries = dailyUsageSummaries,
+                            taskSummaries = taskUsageSummaries,
+                            apiHealthState = apiHealthState,
+                            isNetworkAvailable = isNetworkAvailable,
+                            onOpenSettings = { navigateTab(SettingsRoute) },
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
+                            onInspectTask = { id ->
+                                viewModel.selectTask(id)
+                                navigateTab(AgentRoute)
+                            },
+                            onBack = if (!useRail) ({ navController.popBackStack() }) else null
+                        )
+                    }
+                    composable<AboutDiagnosticsRoute> {
+                        AboutDiagnosticsScreen(
+                            settings = settings,
+                            apiHealthState = apiHealthState,
+                            isNetworkAvailable = isNetworkAvailable,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            recentRecoveryEvents = recentRecoveryEvents,
+                            recentLogs = recentLogs,
+                            onExportRedactedLogs = { viewModel.exportRedactedLogs() },
+                            onClearBufferedLogs = { viewModel.clearBufferedLogs() },
+                            onClearCooldown = { viewModel.clearRateLimitCooldown() },
+                            onOpenSettings = { navigateTab(SettingsRoute) },
+                            onBack = if (!useRail) ({ navController.popBackStack() }) else null
+                        )
+                    }
+                    composable<AccessibilitySetupRoute> {
+                        AccessibilitySetupScreen(
+                            isServiceEnabled = isAccessibilityEnabled,
+                            onRefreshStatus = { viewModel.refreshAccessibilityStatus() },
+                            onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable<BatterySettingsRoute> {
+                        BatterySettingsScreen(
+                            onBack = { navController.popBackStack() }
                         )
                     }
                 }

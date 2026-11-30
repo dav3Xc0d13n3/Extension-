@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -35,17 +36,25 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.ai.ApiHealthState
 import com.example.data.AgentTask
 import com.example.data.TaskStatus
 import com.example.ui.components.AndroidServiceDisclaimerCard
 import com.example.ui.components.BudgetProgressRow
 import com.example.ui.components.ConfirmationBanner
+import com.example.ui.components.EmergencyStopButton
 import com.example.ui.components.NemoCard
+import com.example.ui.components.OfflineApiBanner
+import com.example.ui.components.RaiseBudgetDialog
 import com.example.ui.components.TaskStatusBadge
 import com.example.ui.theme.CharcoalElevated
 import com.example.ui.theme.DeepObsidian
@@ -60,14 +69,23 @@ import com.example.ui.theme.TextSecondary
 @Composable
 fun TasksScreen(
     openTasks: List<AgentTask>,
+    apiHealthState: ApiHealthState,
+    isNetworkAvailable: Boolean,
     onInspectTask: (Long) -> Unit,
     onPauseTask: (Long) -> Unit,
     onResumeTask: (Long) -> Unit,
+    onRaiseBudgetAndResume: (Long, Int, Int, Int, Int) -> Unit,
     onStopTask: (Long) -> Unit,
     onDeleteTask: (Long) -> Unit,
     onConfirm: (Long, Boolean) -> Unit,
+    onClearCooldown: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenHistory: () -> Unit = {},
+    onEmergencyStopAll: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var raiseBudgetTask by remember { mutableStateOf<AgentTask?>(null) }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -83,6 +101,15 @@ fun TasksScreen(
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                if (apiHealthState != ApiHealthState.Available || !isNetworkAvailable) {
+                    OfflineApiBanner(
+                        apiHealthState = apiHealthState,
+                        isNetworkAvailable = isNetworkAvailable,
+                        onClearCooldown = onClearCooldown,
+                        onOpenSettings = onOpenSettings
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
                 Icon(
                     imageVector = Icons.Rounded.Checklist,
                     contentDescription = "No active tasks",
@@ -97,6 +124,13 @@ fun TasksScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(
+                    onClick = onOpenHistory,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("View Task History")
+                }
                 Spacer(Modifier.height(20.dp))
                 AndroidServiceDisclaimerCard()
             }
@@ -106,15 +140,40 @@ fun TasksScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 680.dp),
+                .widthIn(max = 720.dp),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                Text("Active & Paused Tasks (${openTasks.size})", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Active & Paused Tasks (${openTasks.size})", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    OutlinedButton(onClick = onOpenHistory, modifier = Modifier.height(48.dp)) {
+                        Text("History")
+                    }
+                }
+            }
+
+            if (apiHealthState != ApiHealthState.Available || !isNetworkAvailable) {
+                item {
+                    OfflineApiBanner(
+                        apiHealthState = apiHealthState,
+                        isNetworkAvailable = isNetworkAvailable,
+                        onClearCooldown = onClearCooldown,
+                        onOpenSettings = onOpenSettings
+                    )
+                }
+            }
+
+            item {
+                EmergencyStopButton(onEmergencyStop = onEmergencyStopAll)
             }
 
             items(openTasks, key = { it.id }) { task ->
+                val budgetExhausted = task.isBudgetExhausted || !task.budgetPauseReason.isNullOrBlank()
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     NemoCard(
                         glowAccent = task.status.isActive,
@@ -164,7 +223,17 @@ fun TasksScreen(
                         Spacer(Modifier.height(10.dp))
                         BudgetProgressRow(task)
 
-                        task.errorMessage?.let { msg ->
+                        task.rateLimitResumeAtMs?.let { resumeAt ->
+                            val remSec = ((resumeAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Suspended for rate-limit cooldown (${remSec}s remaining)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = StatusWarning
+                            )
+                        }
+
+                        (task.budgetPauseReason ?: task.errorMessage)?.let { msg ->
                             Spacer(Modifier.height(8.dp))
                             Text(msg, style = MaterialTheme.typography.bodyMedium, color = StatusWarning)
                         }
@@ -188,13 +257,23 @@ fun TasksScreen(
                                 }
                             } else if (task.status == TaskStatus.PAUSED) {
                                 Button(
-                                    onClick = { onResumeTask(task.id) },
+                                    onClick = {
+                                        if (budgetExhausted) {
+                                            raiseBudgetTask = task
+                                        } else {
+                                            onResumeTask(task.id)
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f).height(48.dp).testTag("resume_task_${task.id}"),
                                     colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = DeepObsidian)
                                 ) {
-                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Icon(
+                                        imageVector = if (budgetExhausted) Icons.Rounded.TrendingUp else Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Resume")
+                                    Text(if (budgetExhausted) "Raise Budget" else "Resume")
                                 }
                             }
 
@@ -239,5 +318,15 @@ fun TasksScreen(
                 AndroidServiceDisclaimerCard()
             }
         }
+    }
+
+    raiseBudgetTask?.let { task ->
+        RaiseBudgetDialog(
+            task = task,
+            onDismiss = { raiseBudgetTask = null },
+            onConfirmRaise = { req, tok, durSec, retries ->
+                onRaiseBudgetAndResume(task.id, req, tok, durSec, retries)
+            }
+        )
     }
 }

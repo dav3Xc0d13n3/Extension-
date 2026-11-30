@@ -1,7 +1,11 @@
 package com.example.tools
 
+import com.example.accessibility.AccessibilityController
+import com.example.accessibility.AppLauncher
 import com.example.ai.FunctionDefinitionDto
 import com.example.ai.ToolDefinitionDto
+import com.example.browser.BrowserController
+import com.example.companion.CompanionGateway
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -94,6 +98,51 @@ class ToolRegistry(
                     FinishTaskTool()
                 )
             )
+        }
+
+        fun createFullRegistry(
+            urlLauncher: UrlLauncher,
+            accessibilityController: AccessibilityController,
+            appLauncher: AppLauncher,
+            browserController: BrowserController,
+            waitSleepFn: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+            companionGateway: CompanionGateway? = null
+        ): ToolRegistry {
+            val baseTools = mutableListOf(
+                // Stage 1 tools
+                OpenUrlTool(urlLauncher),
+                WaitTool(waitSleepFn),
+                SaveCheckpointTool(),
+                NotifyUserTool(),
+                RequestConfirmationTool(),
+                FinishTaskTool(),
+                // Stage 2 Accessibility & App tools
+                InspectCurrentScreenTool(accessibilityController),
+                InspectAccessibleElementsTool(accessibilityController),
+                ClickElementTool(accessibilityController),
+                EnterTextTool(accessibilityController),
+                ScrollScreenTool(accessibilityController),
+                PressBackTool(accessibilityController),
+                LaunchApplicationTool(appLauncher),
+                WaitForConditionTool(accessibilityController),
+                // Stage 2 Controlled WebView / Hybrid Companion Browser tools
+                OpenBrowserTabTool(browserController),
+                NavigateBrowserTool(browserController),
+                InspectWebpageTool(browserController),
+                FindWebElementTool(browserController),
+                FillWebInputTool(browserController),
+                SelectWebOptionTool(browserController)
+            )
+            if (companionGateway != null) {
+                baseTools.addAll(
+                    listOf(
+                        ListBrowserTabsTool(companionGateway),
+                        SwitchBrowserTabTool(companionGateway),
+                        CloseBrowserTabTool(companionGateway)
+                    )
+                )
+            }
+            return ToolRegistry(baseTools)
         }
     }
 }

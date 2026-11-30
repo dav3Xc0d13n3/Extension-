@@ -19,15 +19,23 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -36,6 +44,7 @@ import com.example.data.AgentTask
 import com.example.data.TaskStatus
 import com.example.ui.components.NemoCard
 import com.example.ui.components.TaskStatusBadge
+import com.example.ui.theme.CharcoalSurface
 import com.example.ui.theme.DeepObsidian
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.StatusError
@@ -53,8 +62,14 @@ fun HistoryScreen(
     onInspectTask: (Long) -> Unit,
     onRerunGoal: (String) -> Unit,
     onDeleteTask: (Long) -> Unit,
+    onClearHistory: () -> Unit = {},
+    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    if (onBack != null) {
+        androidx.activity.compose.BackHandler(onBack = onBack)
+    }
+    var confirmClear by remember { mutableStateOf(false) }
     val dateFmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
 
     Box(
@@ -85,6 +100,12 @@ fun HistoryScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
+                if (onBack != null) {
+                    Spacer(Modifier.height(16.dp))
+                    TextButton(onClick = onBack) {
+                        Text("Back")
+                    }
+                }
             }
             return@Box
         }
@@ -97,7 +118,26 @@ fun HistoryScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                Text("Task History (${historyTasks.size})", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Task History (${historyTasks.size})", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    Row {
+                        IconButton(
+                            onClick = { confirmClear = true },
+                            modifier = Modifier.size(48.dp).testTag("history_clear_all_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear history", tint = StatusError)
+                        }
+                        if (onBack != null) {
+                            TextButton(onClick = onBack) {
+                                Text("Back")
+                            }
+                        }
+                    }
+                }
             }
 
             items(historyTasks, key = { it.id }) { task ->
@@ -168,5 +208,30 @@ fun HistoryScreen(
                 }
             }
         }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            containerColor = CharcoalSurface,
+            title = { Text("Clear Finished Task History?", color = TextPrimary) },
+            text = { Text("Removes completed, failed, and cancelled tasks from Room history.", color = TextSecondary) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onClearHistory()
+                        confirmClear = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError, contentColor = TextPrimary)
+                ) {
+                    Text("Clear All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
