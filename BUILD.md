@@ -10,9 +10,9 @@ Even if you are using your phone, you can trigger and monitor builds directly fr
 1. Open your repository on GitHub in your phone browser.
 2. Tap the **Actions** tab.
 3. Select the workflow you wish to run:
-   - **Android CI** (`android.yml`): Builds the Android debug APK and runs unit tests.
-   - **Extension CI** (`extension.yml`): Builds and tests the Chrome/Kiwi extension.
-   - **Release & Build** (`release.yml`): Automatically packages release artifacts and publishes a GitHub Release.
+   - **Android CI** (`android.yml`): Builds the Android debug APK and runs unit tests (JDK 21 + Gradle 9.3.1).
+   - **Extension CI** (`extension.yml`): Installs dependencies, runs TypeScript/Vite build + Vitest tests, and packages `nemo-extension.zip`.
+   - **Release & Build** (`release.yml`): Packages release artifacts and publishes a GitHub Release.
 4. For `workflow_dispatch` workflows, tap **Run workflow**, select the branch (`main`), and tap the green **Run workflow** button.
 
 ---
@@ -24,7 +24,7 @@ Once a workflow completes successfully:
 2. Scroll down to the **Artifacts** section at the bottom of the summary page.
 3. Tap on the artifact to download it directly to your phone:
    - `nemo-ai-debug-apk`: The installable Android Debug APK.
-   - `nemo-extension.zip`: The packaged Chrome/Kiwi extension zip.
+   - `nemo-extension`: Contains `nemo-extension.zip` with `manifest.json` at the zip root.
    - `android-reports`: Test reports and build logs.
 
 ---
@@ -32,7 +32,7 @@ Once a workflow completes successfully:
 ## 3. Configuring Optional Signing Secrets (For Signed Release APKs)
 
 To generate a signed release APK (`nemo-ai-release.apk`) in the release workflow:
-1. Generate an upload keystore on your device or via keytool:
+1. Generate an upload keystore using alias `upload` (matching `app/build.gradle.kts`):
    ```bash
    keytool -genkey -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
    ```
@@ -44,7 +44,7 @@ To generate a signed release APK (`nemo-ai-release.apk`) in the release workflow
 4. Add the following four secrets:
    - `KEYSTORE_BASE64`: The base64-encoded string of your keystore.
    - `KEYSTORE_PASSWORD`: The password for the keystore.
-   - `KEY_ALIAS`: `upload` (or your chosen key alias).
+   - `KEY_ALIAS`: `upload`
    - `KEY_PASSWORD`: The password for the key.
 5. If any of these secrets are missing, the workflow will gracefully skip signing and only output the debug APK and extension zip.
 
@@ -53,10 +53,6 @@ To generate a signed release APK (`nemo-ai-release.apk`) in the release workflow
 ## 4. Creating a Release
 
 To publish a new official release:
-1. Create and push a git tag starting with `v` (e.g., `v1.0.0`):
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-2. Alternatively, go to **Actions** → **Release & Build** → **Run workflow**, enter the tag name (`v1.0.0`), and run it.
-3. Navigate to the **Releases** page of your repository to download your signed/unsigned APKs and extension zip directly to your phone.
+1. From the GitHub website/mobile browser, go to **Actions** → **Release & Build** → **Run workflow**, enter a tag name (e.g., `v1.0.0`), and tap **Run workflow**.
+   - Alternatively, create and push a git tag starting with `v`: `git tag v1.0.0 && git push origin v1.0.0`.
+2. Navigate to the **Releases** page of your repository to download `nemo-ai-debug.apk`, `nemo-extension.zip`, and (if signing secrets were added) `nemo-ai-release.apk` directly to your phone.

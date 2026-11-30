@@ -27,11 +27,11 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -39,25 +39,37 @@ jobs:
       - name: Make Gradle Wrapper Executable
         run: chmod +x gradlew
 
+      - name: Prepare Debug Keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v -keystore debug.keystore \
+                -storepass android -alias androiddebugkey -keypass android \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
           cache: 'npm'
-          cache-dependency-path: extension/package-lock.json
+          cache-dependency-path: extension/package.json
 
       - name: Build and Package Extension
         working-directory: extension
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install
-          fi
+          npm install --no-audit --no-fund
           npm run build
-          if npm run | grep -q "test"; then
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
             npm test
+          else
+            echo "No test script found in extension/package.json, skipping tests."
           fi
+          test -f dist/manifest.json || (echo "::error::dist/manifest.json not found!" && exit 1)
           cd dist
           zip -r ../../nemo-extension.zip .
           cd ..
@@ -65,7 +77,7 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Prepare Debug APK
+      - name: Prepare Release Assets
         run: |
           mkdir -p release-assets
           cp app/build/outputs/apk/debug/*.apk release-assets/nemo-ai-debug.apk
@@ -85,10 +97,10 @@ jobs:
             export KEYSTORE_PATH="$(pwd)/release.jks"
             export STORE_PASSWORD="$KEYSTORE_PASSWORD"
             ./gradlew assembleRelease --stacktrace
-            
+
             if ls app/build/outputs/apk/release/*.apk 1> /dev/null 2>&1; then
               cp app/build/outputs/apk/release/*.apk release-assets/nemo-ai-release.apk
-              echo "signed=true" >> $GITHUB_OUTPUT
+              echo "signed=true" >> "$GITHUB_OUTPUT"
               echo "Signed release APK successfully built."
             else
               echo "::error::Release APK not found after assembleRelease."
@@ -96,16 +108,16 @@ jobs:
             fi
           else
             echo "Signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) not configured. Skipping signed release APK build."
-            echo "signed=false" >> $GITHUB_OUTPUT
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Determine Release Tag
         id: get_tag
         run: |
           if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            echo "TAG=${{ inputs.tag_name }}" >> $GITHUB_OUTPUT
+            echo "TAG=${{ inputs.tag_name }}" >> "$GITHUB_OUTPUT"
           else
-            echo "TAG=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+            echo "TAG=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create GitHub Release and Upload Assets
@@ -113,10 +125,7 @@ jobs:
         with:
           tag_name: ${{ steps.get_tag.outputs.TAG }}
           name: Release ${{ steps.get_tag.outputs.TAG }}
-          files: |
-            release-assets/nemo-ai-debug.apk
-            release-assets/nemo-extension.zip
-            release-assets/nemo-ai-release.apk
+          files: release-assets/*
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

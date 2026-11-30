@@ -16,3 +16,9 @@
 local.properties
 .env
 debug.keystore
+node_modules/
+extension/node_modules/
+extension/dist/
+nemo-extension.zip
+release-assets/
+release.jks

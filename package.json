@@ -5,10 +5,10 @@
   "type": "module",
   "description": "Chrome/Kiwi Manifest V3 companion extension for NEMO AI Android agent",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -p ./extension/tsconfig.json && node extension/scripts/build.mjs",
-    "test": "vitest run",
-    "typecheck": "tsc -p ./extension/tsconfig.json"
+    "dev": "npm --prefix extension run dev",
+    "build": "npm --prefix extension run build",
+    "test": "npm --prefix extension test",
+    "typecheck": "npm --prefix extension run typecheck"
   },
   "dependencies": {
     "react": "^18.3.1",
