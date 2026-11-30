@@ -59,20 +59,39 @@ jobs:
           cache: 'npm'
           cache-dependency-path: extension/package.json
 
-      - name: Build and Package Extension
+      - name: Install Extension Dependencies
+        working-directory: extension
+        run: npm install --no-audit --no-fund
+
+      - name: Build Extension
+        working-directory: extension
+        run: npm run build
+
+      - name: Run Extension Tests
         working-directory: extension
         run: |
-          npm install --no-audit --no-fund
-          npm run build
           if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
             npm test
           else
             echo "No test script found in extension/package.json, skipping tests."
           fi
+
+      - name: Package Extension into Zip
+        if: always()
+        working-directory: extension
+        run: |
           test -f dist/manifest.json || (echo "::error::dist/manifest.json not found!" && exit 1)
           cd dist
           zip -r ../../nemo-extension.zip .
           cd ..
+
+      - name: Upload Extension Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nemo-extension
+          path: nemo-extension.zip
+          retention-days: 30
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace

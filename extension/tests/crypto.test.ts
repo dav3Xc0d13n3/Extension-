@@ -1,6 +1,9 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  base64ToBytes,
   buildAad,
+  bytesToBase64,
   computeEcdhSharedSecret,
   computeKeyProof,
   constantTimeEqualStrings,
@@ -15,7 +18,7 @@ import {
 } from "../src/shared/crypto";
 
 describe("Companion WebCrypto ECDH + HKDF + AES-GCM", () => {
-  it("completes ECDH P-256 + HKDF + keyProof + AES-GCM encrypted round-trip", async () => {
+  it("completes ECDH P-256 + HKDF + keyProof + AES-GCM encrypted round-trip and rejects tampering", async () => {
     const pairingCode = "48291037";
     const clientKp = await generateEcKeyPair();
     const serverKp = await generateEcKeyPair();
@@ -48,6 +51,14 @@ describe("Companion WebCrypto ECDH + HKDF + AES-GCM", () => {
 
     const decrypted = await decryptAesGcm(serverKeys.aesKeyBytes, ivB64, ciphertextB64, aad);
     expect(JSON.parse(decrypted)).toEqual({ type: "hello", ok: true });
+
+    // Tampered ciphertext must fail AEAD authentication
+    const ctBytes = base64ToBytes(ciphertextB64);
+    ctBytes[0] ^= 0xff;
+    const tamperedCiphertextB64 = bytesToBase64(ctBytes);
+    await expect(
+      decryptAesGcm(serverKeys.aesKeyBytes, ivB64, tamperedCiphertextB64, aad)
+    ).rejects.toThrow();
 
     // Wrong counter / direction in AAD must fail AEAD authentication
     const tamperedAad = buildAad(1, "dev-123", "c2s", 2);

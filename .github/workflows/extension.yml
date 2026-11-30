@@ -55,6 +55,7 @@ jobs:
           fi
 
       - name: Package Extension into Zip
+        if: always()
         run: |
           test -f dist/manifest.json || (echo "::error::dist/manifest.json not found!" && exit 1)
           cd dist
@@ -62,6 +63,7 @@ jobs:
           cd ..
 
       - name: Upload Extension Artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: nemo-extension
