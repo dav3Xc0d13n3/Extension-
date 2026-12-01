@@ -213,6 +213,8 @@ export interface ToolResultPayload {
   tabs?: CompanionTabInfo[];
   requiresUserManualAction?: boolean;
   inFlight?: boolean;
+  status?: "completed" | "in_progress" | "unknown";
+  replay?: boolean;
   untrusted: true;
 }
 

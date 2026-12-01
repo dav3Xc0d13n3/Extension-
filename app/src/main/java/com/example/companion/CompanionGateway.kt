@@ -1020,10 +1020,18 @@ class CompanionGateway(
             CompanionProtocol.TYPE_TOOL_RESULT -> {
                 val res = msg.payload?.let { runCatching { json.decodeFromJsonElement<ToolResultPayload>(it) }.getOrNull() }
                 if (res != null && res.callId.isNotBlank()) {
-                    if (res.inFlight) {
+                    if (res.inFlight || res.status == "in_progress") {
                         logger.i(TAG, "Companion reports callId=${res.callId} still in flight")
                     } else {
-                        pendingToolCalls.remove(res.callId)?.deferred?.complete(res)
+                        if (res.replay) {
+                            logger.i(TAG, "Accepted replayed tool.result for callId=${res.callId}")
+                        }
+                        val normalized = if (res.status == "unknown" && res.failureReason.isNullOrBlank()) {
+                            res.copy(success = false, failureReason = "CALL_NOT_FOUND")
+                        } else {
+                            res
+                        }
+                        pendingToolCalls.remove(res.callId)?.deferred?.complete(normalized)
                     }
                 }
             }

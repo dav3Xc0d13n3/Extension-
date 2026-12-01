@@ -93,7 +93,7 @@ export class CompanionClient {
   private heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
   private manualDisconnect = false;
-  private inFlightCalls = new Set<string>();
+  private inFlightCalls = new Map<string, string>();
   private completedToolResults = new Map<string, ToolResultPayload>();
 
   private pendingPair: {
@@ -815,15 +815,24 @@ export class CompanionClient {
         if (q?.callId) {
           const cached = this.completedToolResults.get(q.callId);
           if (cached) {
-            await this.sendEncrypted("tool.result", cached as unknown as Record<string, unknown>, q.callId);
+            const replayResp: ToolResultPayload = {
+              ...cached,
+              inFlight: false,
+              status: "completed",
+              replay: true,
+              untrusted: true,
+            };
+            await this.sendEncrypted("tool.result", replayResp as unknown as Record<string, unknown>, q.callId);
           } else if (this.inFlightCalls.has(q.callId)) {
             const inFlightResp: ToolResultPayload = {
               callId: q.callId,
-              toolName: "",
+              toolName: this.inFlightCalls.get(q.callId) ?? "",
               success: false,
               failureReason: "IN_FLIGHT",
               observed: "Tool execution still in progress",
               inFlight: true,
+              status: "in_progress",
+              replay: false,
               untrusted: true,
             };
             await this.sendEncrypted("tool.result", inFlightResp as unknown as Record<string, unknown>, q.callId);
@@ -833,8 +842,10 @@ export class CompanionClient {
               toolName: "",
               success: false,
               failureReason: "CALL_NOT_FOUND",
-              observed: "No active or recent tool call found",
+              observed: "Unknown tool call: no active or recent tool call found",
               inFlight: false,
+              status: "unknown",
+              replay: false,
               untrusted: true,
             };
             await this.sendEncrypted("tool.result", missingResp as unknown as Record<string, unknown>, q.callId);
@@ -848,13 +859,20 @@ export class CompanionClient {
         if (req?.callId && req?.toolName) {
           const cached = this.completedToolResults.get(req.callId);
           if (cached) {
-            await this.sendEncrypted("tool.result", cached as unknown as Record<string, unknown>, req.callId);
+            const replayResp: ToolResultPayload = {
+              ...cached,
+              inFlight: false,
+              status: "completed",
+              replay: true,
+              untrusted: true,
+            };
+            await this.sendEncrypted("tool.result", replayResp as unknown as Record<string, unknown>, req.callId);
             break;
           }
           if (this.inFlightCalls.has(req.callId)) {
             break;
           }
-          this.inFlightCalls.add(req.callId);
+          this.inFlightCalls.set(req.callId, req.toolName);
           try {
             const outcome = await this.browser.executeOnActiveTab(req.toolName, req.args || {});
             const result: ToolResultPayload = {
@@ -862,6 +880,8 @@ export class CompanionClient {
               toolName: req.toolName,
               ...outcome,
               inFlight: false,
+              status: "completed",
+              replay: false,
               untrusted: true,
             };
             this.cacheToolResult(req.callId, result);
@@ -1030,6 +1050,8 @@ export class CompanionClient {
     this.aesKeyBytes = null;
     this.outboundCounter = 0;
     this.replayGuard = new ReplayCounterGuard(0);
+    this.inFlightCalls.clear();
+    this.completedToolResults.clear();
     await clearCompanionMeta();
     this.setState({
       connectionState: nextState,

@@ -260,6 +260,8 @@ data class ToolResultPayload(
     val tabs: List<CompanionTabInfo> = emptyList(),
     val requiresUserManualAction: Boolean = false,
     val inFlight: Boolean = false,
+    val status: String? = null,
+    val replay: Boolean = false,
     val untrusted: Boolean = true
 )
 

@@ -25,7 +25,6 @@ import {
   ResumeConfirmPayload,
   ResumeHelloPayload,
   ToolQueryPayload,
-  ToolRequestPayload,
   ToolResultPayload,
   WireFrame,
 } from "../src/shared/protocol";
@@ -78,6 +77,8 @@ class FakeAndroidCompanionServer {
   public resumeCount = 0;
   public sockets: FakeWebSocket[] = [];
   public seenC2sCounters: number[] = [];
+  public onDecryptedClientFrame: ((ws: FakeWebSocket, inner: WireFrame) => void) | null = null;
+  public onResumeCompleted: ((resumeCount: number, ws: FakeWebSocket) => void) | null = null;
 
   attachSocket = (url: string): WebSocket => {
     const ws = new FakeWebSocket(url, (sock, raw) => {
@@ -89,13 +90,26 @@ class FakeAndroidCompanionServer {
     return ws as unknown as WebSocket;
   };
 
+  get currentSocket(): FakeWebSocket {
+    if (!this.activeWs) throw new Error("No active socket");
+    return this.activeWs;
+  }
+
   dropCurrentSocket(code = 1006, reason = "Network drop") {
     this.activeWs?.close(code, reason);
   }
 
   async sendEncryptedToolRequest(callId: string, toolName: string, args: Record<string, unknown>) {
-    if (!this.activeWs) throw new Error("No active socket");
-    await this.sendEncrypted(this.activeWs, "tool.request", { callId, toolName, args }, callId);
+    await this.sendEncrypted(this.currentSocket, "tool.request", { callId, toolName, args }, callId);
+  }
+
+  async sendEncryptedToolQuery(callId: string, ws: FakeWebSocket = this.currentSocket) {
+    await this.sendEncrypted(
+      ws,
+      "tool.query",
+      { callId } satisfies ToolQueryPayload as unknown as Record<string, unknown>,
+      callId
+    );
   }
 
   private async handleClientMessage(ws: FakeWebSocket, raw: string) {
@@ -197,6 +211,7 @@ class FakeAndroidCompanionServer {
         authenticated: true,
         grantedScopes: ["run_tasks", "read_page_context", "interact", "manage_tabs", "navigate", "view_history"],
       });
+      this.onResumeCompleted?.(this.resumeCount, ws);
       return;
     }
 
@@ -215,8 +230,6 @@ class FakeAndroidCompanionServer {
       this.onDecryptedClientFrame?.(ws, inner);
     }
   }
-
-  public onDecryptedClientFrame: ((ws: FakeWebSocket, inner: WireFrame) => void) | null = null;
 
   async sendEncrypted(
     ws: FakeWebSocket,
@@ -302,9 +315,30 @@ function createBridge(
   };
 }
 
-async function flushMicrotasks(rounds = 8) {
-  for (let i = 0; i < rounds; i++) {
-    await Promise.resolve();
+/**
+ * Deterministic event-driven waiter: resolves synchronously when notified by
+ * client state updates or server frame callbacks (no timer polling or sleeps).
+ */
+class SignalHub {
+  private waiters = new Set<() => void>();
+
+  notify = () => {
+    for (const check of Array.from(this.waiters)) {
+      check();
+    }
+  };
+
+  waitFor(predicate: () => boolean): Promise<void> {
+    if (predicate()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (predicate()) {
+          this.waiters.delete(check);
+          resolve();
+        }
+      };
+      this.waiters.add(check);
+    });
   }
 }
 
@@ -322,57 +356,61 @@ describe("CompanionClient B1/B2 hardening & manifest constraints", () => {
   });
 
   it("pairs cleanly, survives 20 consecutive reconnect resume handshakes with counter reset, and persists pairing in chrome.storage.local", async () => {
+    const hub = new SignalHub();
     const server = new FakeAndroidCompanionServer();
+    server.onResumeCompleted = () => hub.notify();
     const client = new CompanionClient(createBridge(), {
       heartbeatIntervalMs: 0,
       heartbeatTimeoutMs: 0,
       webSocketFactory: server.attachSocket,
     });
+    client.subscribe(() => hub.notify());
 
     await client.pair({ host: "127.0.0.1", port: 18790, code: "12345678", deviceName: "Test Kiwi" });
-    await vi.waitFor(() => expect(client.getSnapshot().connectionState).toBe("connected"));
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
 
-    // Pairing metadata + pairingSecret persisted in chrome.storage.local
     const stored = storageBacked.localMap.get("nemo_companion_meta_v2") as { pairingSecretB64?: string } | undefined;
     expect(stored?.pairingSecretB64).toBeTruthy();
 
-    // Run 20 reconnect cycles using connectExisting() -> B1 resume handshake resets per-socket counters cleanly
     for (let i = 0; i < 20; i++) {
       await client.connectExisting();
-      await vi.waitFor(() => expect(server.resumeCount).toBe(i + 1));
-      await vi.waitFor(() => expect(client.getSnapshot().connectionState).toBe("connected"));
+      await hub.waitFor(() => server.resumeCount === i + 1 && client.getSnapshot().connectionState === "connected");
     }
     expect(server.resumeCount).toBe(20);
 
-    // forgetDevice wipes stored credentials completely
     await client.forgetDevice();
     expect(storageBacked.localMap.has("nemo_companion_meta_v2")).toBe(false);
     expect(client.getSnapshot().deviceId).toBeNull();
   });
 
   it("rejects tampered server resume proof and transitions to needs_repair", async () => {
+    const hub = new SignalHub();
     const server = new FakeAndroidCompanionServer();
     const client = new CompanionClient(createBridge(), {
       heartbeatIntervalMs: 0,
       heartbeatTimeoutMs: 0,
       webSocketFactory: server.attachSocket,
     });
+    client.subscribe(() => hub.notify());
 
     await client.pair({ host: "127.0.0.1", port: 18790, code: "87654321" });
-    await vi.waitFor(() => expect(client.getSnapshot().connectionState).toBe("connected"));
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
 
     server.tamperServerProof = true;
     await client.connectExisting();
-    await vi.waitFor(() => expect(client.getSnapshot().connectionState).toBe("needs_repair"));
+    await hub.waitFor(() => client.getSnapshot().connectionState === "needs_repair");
     expect(client.getSnapshot().lastError).toContain("Server resume proof verification failed");
   });
 
-  it("heartbeat timeout triggers reconnect without manual interaction and deduplicates in-flight/completed tool calls on tool.query", async () => {
+  it("heartbeat timeout triggers reconnect without manual interaction and deduplicates completed tool calls on tool.query", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const hub = new SignalHub();
     const server = new FakeAndroidCompanionServer();
     let execCount = 0;
     const client = new CompanionClient(
       createBridge(async (toolName) => {
         execCount += 1;
+        hub.notify();
         return { success: true, observed: `executed-${toolName}-${execCount}`, untrusted: true };
       }),
       {
@@ -381,40 +419,273 @@ describe("CompanionClient B1/B2 hardening & manifest constraints", () => {
         webSocketFactory: server.attachSocket,
       }
     );
+    let seenReconnecting = false;
+    client.subscribe((snap) => {
+      if (snap.connectionState === "reconnecting") seenReconnecting = true;
+      hub.notify();
+    });
+    server.onResumeCompleted = () => hub.notify();
+
+    let heartbeatFrames = 0;
+    const resultsFromClient: ToolResultPayload[] = [];
+    server.onDecryptedClientFrame = (_ws, inner) => {
+      if (inner.type === "tool.result") {
+        resultsFromClient.push(inner.payload as unknown as ToolResultPayload);
+      }
+      if (inner.type === "session.status") {
+        heartbeatFrames += 1;
+      }
+      hub.notify();
+      // Deliberately do NOT reply to heartbeat session.status so heartbeat timeout fires on timer advance.
+    };
+
+    await client.pair({ host: "127.0.0.1", port: 18790, code: "11223344" });
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
+    const firstSocket = server.currentSocket;
+
+    // 1. Send tool.request -> executes once and returns original non-replay result
+    await server.sendEncryptedToolRequest("call-dedupe-1", "inspect_webpage", {});
+    await hub.waitFor(
+      () =>
+        execCount === 1 &&
+        resultsFromClient.some(
+          (r) =>
+            r.callId === "call-dedupe-1" &&
+            r.observed === "executed-inspect_webpage-1" &&
+            !r.replay
+        )
+    );
+
+    // 2. Advance 60ms heartbeat interval -> wait for session.status frame & armHeartbeatTimeout microtask
+    const priorHeartbeats = heartbeatFrames;
+    await vi.advanceTimersByTimeAsync(60);
+    await hub.waitFor(() => heartbeatFrames > priorHeartbeats);
+    await Promise.resolve();
+
+    // Advance 40ms heartbeat timeout + 1ms to trigger 0ms attempt-1 reconnect timer -> wait until NEW resumed session is connected
+    await vi.advanceTimersByTimeAsync(40);
+    await vi.advanceTimersByTimeAsync(1);
+    await hub.waitFor(
+      () =>
+        seenReconnecting &&
+        server.resumeCount >= 1 &&
+        server.currentSocket !== firstSocket &&
+        client.getSnapshot().connectionState === "connected"
+    );
+
+    // 3. Query completed callId on NEW resumed socket -> returns cached result marked replay: true, execCount stays 1
+    await server.sendEncryptedToolQuery("call-dedupe-1", server.currentSocket);
+    await hub.waitFor(() => resultsFromClient.filter((r) => r.callId === "call-dedupe-1").length === 2);
+
+    const matching = resultsFromClient.filter((r) => r.callId === "call-dedupe-1");
+    expect(matching).toHaveLength(2);
+    expect(matching[0].replay).toBe(false);
+    expect(matching[1].replay).toBe(true);
+    expect(matching[1].status).toBe("completed");
+    expect(matching[1].observed).toBe("executed-inspect_webpage-1");
+    expect(execCount).toBe(1);
+
+    await client.forgetDevice();
+  });
+
+  it("completed call + reconnect + tool.query returns cached result once with replay=true and zero re-execution", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const hub = new SignalHub();
+    const server = new FakeAndroidCompanionServer();
+    let execCount = 0;
+    const client = new CompanionClient(
+      createBridge(async (toolName) => {
+        execCount += 1;
+        hub.notify();
+        return { success: true, observed: `cached-${toolName}-${execCount}`, untrusted: true };
+      }),
+      {
+        heartbeatIntervalMs: 0,
+        heartbeatTimeoutMs: 0,
+        webSocketFactory: server.attachSocket,
+      }
+    );
+    client.subscribe(() => hub.notify());
+    server.onResumeCompleted = () => hub.notify();
 
     const resultsFromClient: ToolResultPayload[] = [];
     server.onDecryptedClientFrame = (_ws, inner) => {
       if (inner.type === "tool.result") {
         resultsFromClient.push(inner.payload as unknown as ToolResultPayload);
       }
-      // Deliberately do NOT reply to heartbeat session.status so heartbeat timeout fires!
+      hub.notify();
     };
 
-    await client.pair({ host: "127.0.0.1", port: 18790, code: "11223344" });
-    await vi.waitFor(() => expect(client.getSnapshot().connectionState).toBe("connected"));
+    await client.pair({ host: "127.0.0.1", port: 18790, code: "22334455" });
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
 
-    // Send a tool.request -> executes once and caches result for call-dedupe-1
-    await server.sendEncryptedToolRequest("call-dedupe-1", "inspect_webpage", {});
-    await vi.waitFor(() => expect(execCount).toBe(1));
-    await vi.waitFor(() =>
-      expect(resultsFromClient.some((r) => r.callId === "call-dedupe-1" && r.observed === "executed-inspect_webpage-1")).toBe(true)
-    );
-
-    // Duplicate tool.query returns cached result WITHOUT re-executing tool!
-    const lastSocket = server.sockets.at(-1)!;
-    await server.sendEncrypted(
-      lastSocket,
-      "tool.query",
-      { callId: "call-dedupe-1" } satisfies ToolQueryPayload as unknown as Record<string, unknown>,
-      "call-dedupe-1"
-    );
-    await vi.waitFor(() =>
-      expect(resultsFromClient.filter((r) => r.callId === "call-dedupe-1").length).toBe(2)
-    );
+    await server.sendEncryptedToolRequest("call-completed-1", "click_web_element", { selector: "#go" });
+    await hub.waitFor(() => resultsFromClient.some((r) => r.callId === "call-completed-1"));
     expect(execCount).toBe(1);
 
-    // Heartbeat (60ms) + unanswered timeout (40ms) -> triggers automatic resume handshake!
-    await vi.waitFor(() => expect(server.resumeCount).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    // Drop socket, advance attempt 1 reconnect delay (0ms), wait for resumed session ready
+    const oldSocket = server.currentSocket;
+    server.dropCurrentSocket(1006, "Transient drop");
+    await hub.waitFor(() => client.getSnapshot().connectionState === "reconnecting");
+    await vi.advanceTimersByTimeAsync(1);
+    await hub.waitFor(
+      () =>
+        server.resumeCount === 1 &&
+        server.currentSocket !== oldSocket &&
+        client.getSnapshot().connectionState === "connected"
+    );
+
+    await server.sendEncryptedToolQuery("call-completed-1", server.currentSocket);
+    await hub.waitFor(() => resultsFromClient.filter((r) => r.callId === "call-completed-1").length === 2);
+
+    const matching = resultsFromClient.filter((r) => r.callId === "call-completed-1");
+    expect(matching).toHaveLength(2);
+    expect(matching[1]).toMatchObject({
+      callId: "call-completed-1",
+      toolName: "click_web_element",
+      success: true,
+      observed: "cached-click_web_element-1",
+      inFlight: false,
+      status: "completed",
+      replay: true,
+    });
+    expect(execCount).toBe(1);
+
+    await client.forgetDevice();
+  });
+
+  it("in-flight call + reconnect + tool.query returns in_progress status and sends final result once upon completion", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    const hub = new SignalHub();
+    const server = new FakeAndroidCompanionServer();
+    let execCount = 0;
+    let resolveInFlight!: (val: Omit<ToolResultPayload, "callId" | "toolName">) => void;
+    const inFlightGate = new Promise<Omit<ToolResultPayload, "callId" | "toolName">>((resolve) => {
+      resolveInFlight = resolve;
+    });
+
+    const client = new CompanionClient(
+      createBridge(async () => {
+        execCount += 1;
+        hub.notify();
+        return inFlightGate;
+      }),
+      {
+        heartbeatIntervalMs: 0,
+        heartbeatTimeoutMs: 0,
+        webSocketFactory: server.attachSocket,
+      }
+    );
+    client.subscribe(() => hub.notify());
+    server.onResumeCompleted = () => hub.notify();
+
+    const resultsFromClient: ToolResultPayload[] = [];
+    server.onDecryptedClientFrame = (_ws, inner) => {
+      if (inner.type === "tool.result") {
+        resultsFromClient.push(inner.payload as unknown as ToolResultPayload);
+      }
+      hub.notify();
+    };
+
+    await client.pair({ host: "127.0.0.1", port: 18790, code: "33445566" });
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
+
+    // Start in-flight tool call
+    await server.sendEncryptedToolRequest("call-inflight-1", "inspect_webpage", {});
+    await hub.waitFor(() => execCount === 1);
+    expect(resultsFromClient.filter((r) => r.callId === "call-inflight-1")).toHaveLength(0);
+
+    // Drop socket while tool is still running, reconnect cleanly
+    const firstSocket = server.currentSocket;
+    server.dropCurrentSocket(1006, "Drop mid-flight");
+    await hub.waitFor(() => client.getSnapshot().connectionState === "reconnecting");
+    await vi.advanceTimersByTimeAsync(1);
+    await hub.waitFor(
+      () =>
+        server.resumeCount === 1 &&
+        server.currentSocket !== firstSocket &&
+        client.getSnapshot().connectionState === "connected"
+    );
+
+    // Query in-flight callId -> returns in_progress status response
+    await server.sendEncryptedToolQuery("call-inflight-1", server.currentSocket);
+    await hub.waitFor(() => resultsFromClient.some((r) => r.callId === "call-inflight-1" && r.inFlight === true));
+
+    const statusResp = resultsFromClient.find((r) => r.callId === "call-inflight-1")!;
+    expect(statusResp).toMatchObject({
+      callId: "call-inflight-1",
+      toolName: "inspect_webpage",
+      success: false,
+      failureReason: "IN_FLIGHT",
+      inFlight: true,
+      status: "in_progress",
+      replay: false,
+    });
+
+    // Complete tool execution -> delivers final result exactly once on the resumed socket
+    resolveInFlight({ success: true, observed: "inflight-complete", untrusted: true });
+    await hub.waitFor(() => resultsFromClient.some((r) => r.callId === "call-inflight-1" && r.inFlight === false));
+
+    const finalResults = resultsFromClient.filter(
+      (r) => r.callId === "call-inflight-1" && r.inFlight === false
+    );
+    expect(finalResults).toHaveLength(1);
+    expect(finalResults[0]).toMatchObject({
+      callId: "call-inflight-1",
+      toolName: "inspect_webpage",
+      success: true,
+      observed: "inflight-complete",
+      inFlight: false,
+      status: "completed",
+      replay: false,
+    });
+    expect(execCount).toBe(1);
+
+    await client.forgetDevice();
+  });
+
+  it("unknown callId on tool.query returns status unknown and does not execute any tool", async () => {
+    const hub = new SignalHub();
+    const server = new FakeAndroidCompanionServer();
+    let execCount = 0;
+    const client = new CompanionClient(
+      createBridge(async () => {
+        execCount += 1;
+        return { success: true, observed: "should-not-run", untrusted: true };
+      }),
+      {
+        heartbeatIntervalMs: 0,
+        heartbeatTimeoutMs: 0,
+        webSocketFactory: server.attachSocket,
+      }
+    );
+    client.subscribe(() => hub.notify());
+
+    const resultsFromClient: ToolResultPayload[] = [];
+    server.onDecryptedClientFrame = (_ws, inner) => {
+      if (inner.type === "tool.result") {
+        resultsFromClient.push(inner.payload as unknown as ToolResultPayload);
+      }
+      hub.notify();
+    };
+
+    await client.pair({ host: "127.0.0.1", port: 18790, code: "44556677" });
+    await hub.waitFor(() => client.getSnapshot().connectionState === "connected");
+
+    await server.sendEncryptedToolQuery("call-unknown-999", server.currentSocket);
+    await hub.waitFor(() => resultsFromClient.some((r) => r.callId === "call-unknown-999"));
+
+    const resp = resultsFromClient.find((r) => r.callId === "call-unknown-999")!;
+    expect(resp).toMatchObject({
+      callId: "call-unknown-999",
+      success: false,
+      failureReason: "CALL_NOT_FOUND",
+      inFlight: false,
+      status: "unknown",
+      replay: false,
+    });
+    expect(execCount).toBe(0);
+
     await client.forgetDevice();
   });
 

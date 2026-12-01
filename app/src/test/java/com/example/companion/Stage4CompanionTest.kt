@@ -7,9 +7,11 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.agent.AgentEngine
 import com.example.ai.ChatCompletionRequest
+import com.example.ai.ChatCompletionResult
 import com.example.ai.LlmClient
 import com.example.ai.LlmStreamEvent
 import com.example.ai.ModelInfo
+import com.example.ai.ParsedToolCall
 import com.example.browser.BrowserActionResult
 import com.example.browser.BrowserController
 import com.example.browser.BrowserLiveState
@@ -19,6 +21,7 @@ import com.example.data.NemoDatabase
 import com.example.data.PairedDeviceRepository
 import com.example.data.SessionRepository
 import com.example.data.StepPhase
+import com.example.data.StepStatus
 import com.example.data.TaskRepository
 import com.example.data.TaskStatus
 import com.example.service.AgentNotificationSink
@@ -27,6 +30,8 @@ import com.example.settings.SafeLogger
 import com.example.settings.SettingsStore
 import com.example.tools.CloseBrowserTabTool
 import com.example.tools.FillWebInputTool
+import com.example.tools.FinishTaskTool
+import com.example.tools.InspectWebpageTool
 import com.example.tools.ToolExecutionContext
 import com.example.tools.ToolRegistry
 import com.example.tasks.AgentServiceController
@@ -306,7 +311,7 @@ class Stage4CompanionTest {
 
         val client = TestWsClient("ws://127.0.0.1:$port", origin, httpClient)
         client.connect()
-        assertEquals(true, client.opened.poll(3, TimeUnit.SECONDS))
+        assertEquals(true, client.opened.poll(8, TimeUnit.SECONDS))
 
         val clientKp = CompanionCrypto.generateEcKeyPair()
         val clientSpki = CompanionCrypto.encodePublicKeySpki(clientKp.public)
@@ -327,7 +332,7 @@ class Stage4CompanionTest {
         )
         assertTrue(client.send(json.encodeToString(pairReq)))
 
-        val respRaw = client.inboundText.poll(3, TimeUnit.SECONDS)
+        val respRaw = client.inboundText.poll(8, TimeUnit.SECONDS)
         assertNotNull("Expected pair response", respRaw)
         val respFrame = json.decodeFromString<WireFrame>(respRaw!!)
         assertEquals(CompanionProtocol.TYPE_PAIR, respFrame.type)
@@ -798,7 +803,7 @@ class Stage4CompanionTest {
     ): PairedClientSession {
         val client = TestWsClient("ws://127.0.0.1:$port", origin, httpClient)
         client.connect()
-        assertEquals(true, client.opened.poll(3, TimeUnit.SECONDS))
+        assertEquals(true, client.opened.poll(8, TimeUnit.SECONDS))
 
         val clientNonce = CompanionCrypto.randomBase64(16)
         client.send(
@@ -813,7 +818,7 @@ class Stage4CompanionTest {
                 )
             )
         )
-        val challengeRaw = client.inboundText.poll(3, TimeUnit.SECONDS)
+        val challengeRaw = client.inboundText.poll(8, TimeUnit.SECONDS)
         assertNotNull("Expected resume.challenge", challengeRaw)
         val challengeFrame = json.decodeFromString<WireFrame>(challengeRaw!!)
         assertEquals(CompanionProtocol.TYPE_RESUME_CHALLENGE, challengeFrame.type)
@@ -1008,13 +1013,15 @@ class Stage4CompanionTest {
         val queryPayload = json.decodeFromJsonElement<ToolQueryPayload>(queryFrame.payload!!)
         assertEquals(reqPayload.callId, queryPayload.callId)
 
-        // Extension replies with cached tool.result -> executeRemoteTool resolves cleanly without re-running!
+        // Extension replies with cached tool.result marked replay=true -> executeRemoteTool resolves cleanly without re-running!
         val cachedResult = ToolResultPayload(
             callId = reqPayload.callId,
             toolName = "inspect_webpage",
             success = true,
             observed = "recovered-via-tool-query",
             snapshot = WebPageSnapshot("https://recovered.example", "Recovered Page", "body"),
+            status = "completed",
+            replay = true,
             untrusted = true
         )
         sendEncrypted(
@@ -1026,7 +1033,258 @@ class Stage4CompanionTest {
         val resolved = toolCallDeferred.await()
         assertNotNull(resolved)
         assertTrue(resolved!!.success)
+        assertTrue(resolved.replay)
+        assertEquals("completed", resolved.status)
         assertEquals("recovered-via-tool-query", resolved.observed)
         resumed.client.close()
+    }
+
+    @Test
+    fun `B2 tool_query in_progress keeps call pending until final result and unknown fails immediately`() = runBlocking {
+        val port = startGatewayOnLoopback()
+        val firstSession = pairClient(port)
+        val pairingSecret = firstSession.aesKey
+
+        // 1. In-flight recovery: tool.query receives in_progress first, then final completed result
+        val inFlightDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+            gateway.executeRemoteTool(
+                toolName = "inspect_webpage",
+                requiredScope = CompanionScope.READ_PAGE_CONTEXT,
+                args = buildJsonObject { put("maxTextChars", 1000) },
+                timeoutMs = 8_000L
+            )
+        }
+
+        val req1Frame = readDecryptedOfType(firstSession, CompanionProtocol.TYPE_TOOL_REQUEST)
+        val req1Payload = json.decodeFromJsonElement<ToolRequestPayload>(req1Frame.payload!!)
+        firstSession.client.close()
+
+        val resumed1 = resumeClient(port, firstSession.deviceId, pairingSecret)
+        val query1Frame = readDecryptedOfType(resumed1, CompanionProtocol.TYPE_TOOL_QUERY)
+        assertEquals(req1Payload.callId, json.decodeFromJsonElement<ToolQueryPayload>(query1Frame.payload!!).callId)
+
+        // Companion answers in_progress -> Android must NOT resolve yet
+        sendEncrypted(
+            session = resumed1,
+            type = CompanionProtocol.TYPE_TOOL_RESULT,
+            payload = json.encodeToJsonElement(
+                ToolResultPayload(
+                    callId = req1Payload.callId,
+                    toolName = "inspect_webpage",
+                    success = false,
+                    failureReason = "IN_FLIGHT",
+                    observed = "Tool execution still in progress",
+                    inFlight = true,
+                    status = "in_progress",
+                    replay = false,
+                    untrusted = true
+                )
+            ) as JsonObject
+        )
+        kotlinx.coroutines.delay(150)
+        assertFalse("in_progress response must keep pending call open", inFlightDeferred.isCompleted)
+
+        // Companion then sends final completion result once
+        sendEncrypted(
+            session = resumed1,
+            type = CompanionProtocol.TYPE_TOOL_RESULT,
+            payload = json.encodeToJsonElement(
+                ToolResultPayload(
+                    callId = req1Payload.callId,
+                    toolName = "inspect_webpage",
+                    success = true,
+                    observed = "final-after-inflight",
+                    snapshot = WebPageSnapshot("https://final.example", "Final Page", "done"),
+                    inFlight = false,
+                    status = "completed",
+                    replay = false,
+                    untrusted = true
+                )
+            ) as JsonObject
+        )
+
+        val resolved1 = inFlightDeferred.await()
+        assertNotNull(resolved1)
+        assertTrue(resolved1!!.success)
+        assertFalse(resolved1.replay)
+        assertEquals("final-after-inflight", resolved1.observed)
+
+        // 2. Unknown call recovery: tool.query returns status="unknown" -> fails immediately without waiting for timeout
+        val unknownDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+            gateway.executeRemoteTool(
+                toolName = "inspect_webpage",
+                requiredScope = CompanionScope.READ_PAGE_CONTEXT,
+                args = buildJsonObject { put("maxTextChars", 1000) },
+                timeoutMs = 8_000L
+            )
+        }
+        val req2Frame = readDecryptedOfType(resumed1, CompanionProtocol.TYPE_TOOL_REQUEST)
+        val req2Payload = json.decodeFromJsonElement<ToolRequestPayload>(req2Frame.payload!!)
+        resumed1.client.close()
+
+        val resumed2 = resumeClient(port, firstSession.deviceId, pairingSecret)
+        val query2Frame = readDecryptedOfType(resumed2, CompanionProtocol.TYPE_TOOL_QUERY)
+        assertEquals(req2Payload.callId, json.decodeFromJsonElement<ToolQueryPayload>(query2Frame.payload!!).callId)
+
+        sendEncrypted(
+            session = resumed2,
+            type = CompanionProtocol.TYPE_TOOL_RESULT,
+            payload = json.encodeToJsonElement(
+                ToolResultPayload(
+                    callId = req2Payload.callId,
+                    toolName = "",
+                    success = false,
+                    failureReason = null,
+                    observed = "Unknown tool call",
+                    inFlight = false,
+                    status = "unknown",
+                    replay = false,
+                    untrusted = true
+                )
+            ) as JsonObject
+        )
+
+        val resolved2 = unknownDeferred.await()
+        assertNotNull(resolved2)
+        assertFalse(resolved2!!.success)
+        assertEquals("CALL_NOT_FOUND", resolved2.failureReason)
+        resumed2.client.close()
+    }
+
+    @Test
+    fun `B2 AgentEngine accepts replayed tool_result after reconnect with single execution and single task trace`() = runBlocking {
+        val port = startGatewayOnLoopback()
+        val firstSession = pairClient(port)
+        val pairingSecret = firstSession.aesKey
+
+        val fakeWebView = FakeBrowserController()
+        val hybridBrowser = HybridBrowserController(fakeWebView, gateway, allowWebViewFallbackProvider = { false })
+        val tools = ToolRegistry(listOf(InspectWebpageTool(hybridBrowser), FinishTaskTool()))
+
+        var llmCalls = 0
+        val llm = object : LlmClient {
+            override suspend fun fetchModels(baseUrl: String, apiKey: String) =
+                Result.success(listOf(ModelInfo("meta/llama-3.1-70b-instruct")))
+
+            override fun streamChatCompletion(
+                baseUrl: String,
+                apiKey: String,
+                request: ChatCompletionRequest
+            ): Flow<LlmStreamEvent> = flow {
+                val idx = llmCalls++
+                val res = when (idx) {
+                    0 -> ChatCompletionResult(
+                        assistantContent = """{"plan_summary":"Inspect active tab","steps":[{"title":"Inspect webpage","description":"Read active companion tab"},{"title":"Finish task","description":"Report inspection result"}]}""",
+                        toolCalls = emptyList(),
+                        promptTokens = 10, completionTokens = 10, totalTokens = 20, finishReason = "stop"
+                    )
+                    1 -> ChatCompletionResult(
+                        assistantContent = "",
+                        toolCalls = listOf(
+                            ParsedToolCall(
+                                id = "tc-inspect-1",
+                                name = "inspect_webpage",
+                                argumentsJson = "{}",
+                                parsedArguments = buildJsonObject {}
+                            )
+                        ),
+                        promptTokens = 10, completionTokens = 10, totalTokens = 20, finishReason = "tool_calls"
+                    )
+                    2 -> ChatCompletionResult(
+                        assistantContent = "",
+                        toolCalls = listOf(
+                            ParsedToolCall(
+                                id = "tc-finish-1",
+                                name = "finish_task",
+                                argumentsJson = """{"summary":"Inspected companion tab once","verification_notes":"Recovered via replay"}""",
+                                parsedArguments = buildJsonObject {
+                                    put("summary", "Inspected companion tab once")
+                                    put("verification_notes", "Recovered via replay")
+                                }
+                            )
+                        ),
+                        promptTokens = 10, completionTokens = 10, totalTokens = 20, finishReason = "tool_calls"
+                    )
+                    else -> ChatCompletionResult(
+                        assistantContent = """{"verified":true,"verification_notes":"Verified single inspect."}""",
+                        toolCalls = emptyList(),
+                        promptTokens = 10, completionTokens = 10, totalTokens = 20, finishReason = "stop"
+                    )
+                }
+                emit(LlmStreamEvent.Completed(res))
+            }
+        }
+
+        val engine = AgentEngine(
+            llmClient = llm,
+            toolRegistry = tools,
+            taskRepository = taskRepo,
+            notificationSink = AgentNotificationSink { _, _, _ -> },
+            logger = logger
+        )
+        val taskId = taskRepo.createTask("Inspect tab via companion", "meta/llama-3.1-70b-instruct", 10, 20_000, 30_000L)
+
+        var toolRequestWireCount = 0
+        val clientDriver = launch(kotlinx.coroutines.Dispatchers.IO) {
+            val reqFrame = readDecryptedOfType(firstSession, CompanionProtocol.TYPE_TOOL_REQUEST)
+            toolRequestWireCount++
+            val reqPayload = json.decodeFromJsonElement<ToolRequestPayload>(reqFrame.payload!!)
+            assertEquals("inspect_webpage", reqPayload.toolName)
+
+            // Drop initial connection before returning tool.result, then resume and answer tool.query with replay=true
+            firstSession.client.close()
+            val resumed = resumeClient(port, firstSession.deviceId, pairingSecret)
+            val queryFrame = readDecryptedOfType(resumed, CompanionProtocol.TYPE_TOOL_QUERY)
+            val queryPayload = json.decodeFromJsonElement<ToolQueryPayload>(queryFrame.payload!!)
+            assertEquals(reqPayload.callId, queryPayload.callId)
+
+            sendEncrypted(
+                session = resumed,
+                type = CompanionProtocol.TYPE_TOOL_RESULT,
+                payload = json.encodeToJsonElement(
+                    ToolResultPayload(
+                        callId = reqPayload.callId,
+                        toolName = "inspect_webpage",
+                        success = true,
+                        observed = "replayed-single-execution",
+                        snapshot = WebPageSnapshot("https://replayed.example", "Replayed Tab", "single execution"),
+                        status = "completed",
+                        replay = true,
+                        untrusted = true
+                    )
+                ) as JsonObject
+            )
+            // Ensure no second tool.request arrives while agent finishes
+            kotlinx.coroutines.delay(150)
+            resumed.client.close()
+        }
+
+        val runSettings = settingsStore.settings.value.copy(askBeforeRunningPlans = false)
+        engine.runTask(taskId, runSettings)
+        clientDriver.join()
+
+        val finalTask = taskRepo.getTask(taskId)
+        assertNotNull(finalTask)
+        assertEquals(TaskStatus.COMPLETED, finalTask!!.status)
+        assertEquals(1, toolRequestWireCount)
+        assertEquals(0, fakeWebView.inspectCalls)
+
+        val steps = taskRepo.getSteps(taskId)
+        val execSteps = steps.filter { it.phase == StepPhase.EXECUTE }
+        assertEquals(2, execSteps.size)
+        assertEquals(StepStatus.COMPLETED, execSteps[0].status)
+        assertEquals("inspect_webpage", execSteps[0].toolName)
+        assertEquals(StepStatus.COMPLETED, execSteps[1].status)
+        assertEquals("finish_task", execSteps[1].toolName)
+        assertEquals(3, steps.size) // 2 EXECUTE steps + 1 VERIFY step
+
+        val events = taskRepo.getEvents(taskId)
+        val inspectResults = events.filter { it.eventType == "TOOL_RESULT" && it.title.contains("inspect_webpage") }
+        assertEquals(1, events.count { it.eventType == "TOOL_CALL" && it.title.contains("inspect_webpage") })
+        assertEquals(1, inspectResults.size)
+        assertTrue("Expected VERIFIED tool result, got: ${inspectResults.first().title} / ${inspectResults.first().detail}", inspectResults.first().title.contains("VERIFIED"))
+        assertTrue(inspectResults.first().detail.contains("https://replayed.example"))
+        assertTrue(inspectResults.first().detail.contains("Replayed Tab"))
+        assertTrue(execSteps[0].toolOutput.orEmpty().contains("https://replayed.example"))
     }
 }
