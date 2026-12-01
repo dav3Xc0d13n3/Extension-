@@ -51,6 +51,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.ai.ApiHealthState
 import com.example.data.RecoveryEvent
 import com.example.settings.LogEntry
@@ -86,6 +87,8 @@ fun AboutDiagnosticsScreen(
     onClearBufferedLogs: () -> Unit,
     onClearCooldown: () -> Unit,
     onOpenSettings: () -> Unit,
+    lastCrashReport: String? = null,
+    onClearCrashReport: () -> Unit = {},
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -95,6 +98,7 @@ fun AboutDiagnosticsScreen(
 
     val context = LocalContext.current
     var actionFeedback by remember { mutableStateOf<String?>(null) }
+    var showLicenses by remember { mutableStateOf(false) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     Box(
@@ -154,17 +158,17 @@ fun AboutDiagnosticsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(Icons.Rounded.Info, contentDescription = null, tint = NeonCyan)
-                            Text("NEMO AI • Stage 3", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text("NEMO AI", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                         }
                         StatusPill(
-                            label = "v1.0",
+                            label = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                             bg = CyanContainer,
                             fg = NeonCyan
                         )
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Android-first autonomous AI agent with RecoveryEngine, WorkManager rate-limit resume, ContextManager, SpeechRecognizer/TTS voice control, and local WebView session monitoring.",
+                        text = "Android-first autonomous AI agent with RecoveryEngine, WorkManager rate-limit resume, ContextManager, SpeechRecognizer/TTS voice control, local WebView session monitoring, and encrypted Companion extension bridge.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -174,6 +178,93 @@ fun AboutDiagnosticsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )
+                    Spacer(Modifier.height(10.dp))
+                    Text("Privacy Summary", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "• API key & companion pairing secrets remain in Android Keystore/EncryptedSharedPreferences and are never backed up to cloud or sent to extensions.\n" +
+                            "• Password fields and sensitive packages are masked/blocked; untrusted web content is delimited.\n" +
+                            "• Exported logs and crash reports redact Bearer tokens, API keys, and Cookie headers.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { showLicenses = !showLicenses },
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("toggle_licenses_button"),
+                        border = BorderStroke(1.dp, CharcoalBorder)
+                    ) {
+                        Text(
+                            if (showLicenses) "Hide Open-Source Licenses" else "Open-Source Licenses",
+                            color = NeonCyan
+                        )
+                    }
+                    if (showLicenses) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "• Jetpack Compose, Material 3, Room, Navigation, WorkManager, Security Crypto (Apache-2.0)\n" +
+                                "• OkHttp & MockWebServer (Apache-2.0)\n" +
+                                "• Kotlin Coroutines & Kotlinx Serialization (Apache-2.0)\n" +
+                                "• Companion Extension: React (MIT), Vite (MIT), Vitest (MIT)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            if (!lastCrashReport.isNullOrBlank()) {
+                item {
+                    NemoCard(glowAccent = true) {
+                        Text("Last Redacted Crash Report", style = MaterialTheme.typography.titleMedium, color = StatusWarning)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = lastCrashReport.take(1500),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            modifier = Modifier.testTag("last_crash_report_text")
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("NEMO AI Crash Report", lastCrashReport))
+                                    actionFeedback = "Copied redacted crash report."
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("copy_crash_report_button"),
+                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
+                            ) {
+                                Text("Copy", color = NeonCyan)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "NEMO AI Redacted Crash Report")
+                                        putExtra(Intent.EXTRA_TEXT, lastCrashReport)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share Crash Report"))
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("share_crash_report_button"),
+                                border = BorderStroke(1.dp, CharcoalBorder)
+                            ) {
+                                Text("Share", color = TextPrimary)
+                            }
+                            OutlinedButton(
+                                onClick = onClearCrashReport,
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("clear_crash_report_button"),
+                                border = BorderStroke(1.dp, StatusError.copy(alpha = 0.6f))
+                            ) {
+                                Text("Clear", color = StatusError)
+                            }
+                        }
+                    }
                 }
             }
 

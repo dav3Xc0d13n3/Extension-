@@ -88,6 +88,8 @@ data class AgentTask(
     @ColumnInfo(defaultValue = "6") val maxRetries: Int = 6,
     @ColumnInfo(defaultValue = "0") val replanCount: Int = 0,
     @ColumnInfo(defaultValue = "2") val maxReplans: Int = 2,
+    @ColumnInfo(defaultValue = "25") val maxIterations: Int = 25,
+    @ColumnInfo(defaultValue = "0") val planApprovalPending: Boolean = false,
     val budgetPauseReason: String? = null,
     val rateLimitResumeAtMs: Long? = null,
     val pendingConfirmationPrompt: String? = null,
@@ -134,6 +136,8 @@ data class TaskStep(
     val toolName: String? = null,
     val toolInputJson: String? = null,
     val toolOutput: String? = null,
+    @ColumnInfo(defaultValue = "'NONE'") val outcomeState: String = "NONE",
+    @ColumnInfo(defaultValue = "''") val redactedArgs: String = "",
     val startedAt: Long? = null,
     val completedAt: Long? = null
 )
@@ -263,7 +267,16 @@ data class PairedDevice(
     val createdAt: Long = System.currentTimeMillis(),
     val expiresAt: Long,
     val lastSeenAt: Long = System.currentTimeMillis(),
-    val lastInboundCounter: Long = 0L,
     val isRevoked: Boolean = false
+)
+
+@Entity(
+    tableName = "spoken_events",
+    indices = [Index("spokenAtMs")]
+)
+data class SpokenEvent(
+    @PrimaryKey val eventId: String,
+    val textHash: String = "",
+    val spokenAtMs: Long = System.currentTimeMillis()
 )
 

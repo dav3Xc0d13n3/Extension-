@@ -17,9 +17,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         BrowserSession::class,
         RecoveryEvent::class,
         UsageRecord::class,
-        PairedDevice::class
+        PairedDevice::class,
+        SpokenEvent::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -32,6 +33,7 @@ abstract class NemoDatabase : RoomDatabase() {
     abstract fun recoveryEventDao(): RecoveryEventDao
     abstract fun usageRecordDao(): UsageRecordDao
     abstract fun pairedDeviceDao(): PairedDeviceDao
+    abstract fun spokenEventDao(): SpokenEventDao
 
     companion object {
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
@@ -151,12 +153,61 @@ abstract class NemoDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE agent_tasks ADD COLUMN maxIterations INTEGER NOT NULL DEFAULT 25")
+                db.execSQL("ALTER TABLE agent_tasks ADD COLUMN planApprovalPending INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE task_steps ADD COLUMN outcomeState TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE task_steps ADD COLUMN redactedArgs TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `spoken_events` (
+                        `eventId` TEXT NOT NULL,
+                        `textHash` TEXT NOT NULL,
+                        `spokenAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`eventId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_spoken_events_spokenAtMs` ON `spoken_events` (`spokenAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `paired_devices_new` (
+                        `id` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `origin` TEXT NOT NULL,
+                        `publicKeySpki` TEXT NOT NULL,
+                        `scopesJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `expiresAt` INTEGER NOT NULL,
+                        `lastSeenAt` INTEGER NOT NULL,
+                        `isRevoked` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `paired_devices_new` (`id`, `name`, `origin`, `publicKeySpki`, `scopesJson`, `createdAt`, `expiresAt`, `lastSeenAt`, `isRevoked`)
+                    SELECT `id`, `name`, `origin`, `publicKeySpki`, `scopesJson`, `createdAt`, `expiresAt`, `lastSeenAt`, `isRevoked`
+                    FROM `paired_devices`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `paired_devices`")
+                db.execSQL("ALTER TABLE `paired_devices_new` RENAME TO `paired_devices`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_paired_devices_expiresAt` ON `paired_devices` (`expiresAt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_paired_devices_isRevoked` ON `paired_devices` (`isRevoked`)")
+            }
+        }
+
         fun build(context: Context): NemoDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 NemoDatabase::class.java,
                 "nemo_ai.db"
-            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build()
+            ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
         }
     }
 }

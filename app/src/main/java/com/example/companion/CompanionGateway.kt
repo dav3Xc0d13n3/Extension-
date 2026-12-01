@@ -11,6 +11,10 @@ import com.example.data.TaskStatus
 import com.example.settings.SafeLogger
 import com.example.settings.SettingsStore
 import com.example.tasks.TaskCoordinator
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -48,6 +52,11 @@ class CompanionGateway(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val taskCoordinatorProvider: (() -> TaskCoordinator)? = null
 ) {
+    private data class PendingToolCallEntry(
+        val deferred: CompletableDeferred<ToolResultPayload>,
+        val toolName: String
+    )
+
     private val resolvedCoordinator: TaskCoordinator
         get() = taskCoordinatorProvider?.invoke() ?: requireNotNull(taskCoordinator) {
             "TaskCoordinator or taskCoordinatorProvider must be provided"
@@ -64,10 +73,17 @@ class CompanionGateway(
     val latestPageContext: StateFlow<PageContextPayload?> = _latestPageContext.asStateFlow()
 
     private val pairingLock = Any()
-    private val deviceCounterLocks = ConcurrentHashMap<String, Any>()
-    private val pendingToolCalls = ConcurrentHashMap<String, CompletableDeferred<ToolResultPayload>>()
+    private val resumeRateLock = Any()
+    private val resumeFailures = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val pendingToolCalls = ConcurrentHashMap<String, PendingToolCallEntry>()
     private val lastPushedConfirmations = ConcurrentHashMap<Long, String>()
     private val serverRef = AtomicReference<CompanionWebSocketServer?>(null)
+
+    @Volatile
+    private var hasActivePairedDevicesCache = false
+
+    @Volatile
+    private var hasRevokedOrExpiredOnlyCache = false
 
     private var observersStarted = false
 
@@ -77,6 +93,16 @@ class CompanionGateway(
     fun startObservers() {
         if (observersStarted) return
         observersStarted = true
+
+        scope.launch {
+            deviceRepository.allDevices.collect { all ->
+                val now = nowMs()
+                val active = all.any { !it.isRevoked && now <= it.expiresAt }
+                hasActivePairedDevicesCache = active
+                hasRevokedOrExpiredOnlyCache = !active && all.isNotEmpty()
+                refreshConnectedState()
+            }
+        }
 
         scope.launch {
             taskRepository.openTasks.collect { open ->
@@ -148,7 +174,12 @@ class CompanionGateway(
         }
     }
 
-    fun startServer(port: Int? = null, allowLan: Boolean? = null): CompanionServerStatus {
+    fun startServer(
+        port: Int? = null,
+        allowLan: Boolean? = null,
+        heartbeatIntervalMs: Long = 20_000L,
+        maxMissedPongs: Int = 3
+    ): CompanionServerStatus {
         val currentSettings = settingsStore.settings.value
         val targetPort = port ?: currentSettings.companionPort
         val lan = allowLan ?: currentSettings.companionAllowLan
@@ -159,6 +190,8 @@ class CompanionGateway(
             val wsServer = CompanionWebSocketServer(
                 logger = logger,
                 ioDispatcher = ioDispatcher,
+                heartbeatIntervalMs = heartbeatIntervalMs,
+                maxMissedPongs = maxMissedPongs,
                 nowMs = nowMs,
                 listener = serverListener
             )
@@ -171,18 +204,22 @@ class CompanionGateway(
                 allowLan = lan,
                 connectedDeviceCount = 0,
                 connectedDeviceIds = emptySet(),
+                statusLabel = computeStatusLabel(CompanionServerState.LISTENING, emptySet(), null, null),
                 lastError = null
             )
             _serverStatus.value = status
             startObservers()
+            refreshConnectedState()
             status
         } catch (e: Exception) {
+            val err = logger.redact(e.message ?: "Failed to bind companion server")
             val status = CompanionServerStatus(
                 state = CompanionServerState.ERROR,
                 bindHost = bindHost,
                 port = targetPort,
                 allowLan = lan,
-                lastError = logger.redact(e.message ?: "Failed to bind companion server")
+                statusLabel = computeStatusLabel(CompanionServerState.ERROR, emptySet(), null, err),
+                lastError = err
             )
             _serverStatus.value = status
             status
@@ -191,11 +228,11 @@ class CompanionGateway(
 
     fun stopServer() {
         serverRef.getAndSet(null)?.stop()
-        pendingToolCalls.values.forEach {
-            it.complete(
+        pendingToolCalls.values.forEach { entry ->
+            entry.deferred.complete(
                 ToolResultPayload(
                     callId = "",
-                    toolName = "",
+                    toolName = entry.toolName,
                     success = false,
                     failureReason = "COMPANION_DISCONNECTED",
                     observed = "Companion server stopped."
@@ -209,7 +246,8 @@ class CompanionGateway(
             state = CompanionServerState.OFF,
             bindHost = if (cur.companionAllowLan) "0.0.0.0" else "127.0.0.1",
             port = cur.companionPort,
-            allowLan = cur.companionAllowLan
+            allowLan = cur.companionAllowLan,
+            statusLabel = computeStatusLabel(CompanionServerState.OFF, emptySet(), null, null)
         )
     }
 
@@ -239,12 +277,19 @@ class CompanionGateway(
         return ws.activeConnections().any { it.isPaired && !it.isClosed }
     }
 
+    suspend fun hasPairedActiveDevices(): Boolean {
+        val now = nowMs()
+        val active = deviceRepository.getActiveDevices().any { !it.isRevoked && now <= it.expiresAt }
+        hasActivePairedDevicesCache = active
+        return active
+    }
+
     suspend fun getConnectedActiveDeviceWithScope(requiredScope: CompanionScope): Pair<CompanionConnection, PairedDevice>? {
         val ws = serverRef.get() ?: return null
         val now = nowMs()
         for (conn in ws.activeConnections()) {
             val devId = conn.authenticatedDeviceId ?: continue
-            if (conn.isClosed) continue
+            if (conn.isClosed || conn.sessionAesKey == null) continue
             val dev = deviceRepository.getDevice(devId) ?: continue
             if (dev.isRevoked || now > dev.expiresAt) continue
             val scopes = deviceRepository.parseScopes(dev.scopesJson)
@@ -260,7 +305,7 @@ class CompanionGateway(
         val now = nowMs()
         for (conn in ws.activeConnections()) {
             val devId = conn.authenticatedDeviceId ?: continue
-            if (conn.isClosed) continue
+            if (conn.isClosed || conn.sessionAesKey == null) continue
             val dev = deviceRepository.getDevice(devId) ?: continue
             if (!dev.isRevoked && now <= dev.expiresAt) {
                 return conn to dev
@@ -284,6 +329,7 @@ class CompanionGateway(
         deviceRepository.revokeDevice(deviceId)
         keyStore.removeSessionKey(deviceId)
         serverRef.get()?.disconnectDevice(deviceId, "Device revoked by user")
+        hasActivePairedDevicesCache = deviceRepository.getActiveDevices().any { !it.isRevoked && nowMs() <= it.expiresAt }
         refreshConnectedState()
         logger.i(TAG, "Revoked and disconnected companion device $deviceId")
     }
@@ -309,7 +355,7 @@ class CompanionGateway(
 
         val callId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<ToolResultPayload>()
-        pendingToolCalls[callId] = deferred
+        pendingToolCalls[callId] = PendingToolCallEntry(deferred = deferred, toolName = toolName)
 
         val req = ToolRequestPayload(callId = callId, toolName = toolName, args = args)
         val sent = sendEncryptedMessage(
@@ -324,6 +370,9 @@ class CompanionGateway(
             return null
         }
 
+        // B2 recovery: If the socket drops mid-flight, deferred remains alive for the timeout
+        // window; when the extension reconnects and confirms resume, handleResumeConfirm sends
+        // tool.query(callId) to recover the cached result without re-running the tool.
         val res = withTimeoutOrNull(timeoutMs) { deferred.await() }
         pendingToolCalls.remove(callId)
         return res ?: ToolResultPayload(
@@ -393,6 +442,14 @@ class CompanionGateway(
 
             CompanionProtocol.TYPE_PAIR -> {
                 handlePairRequest(connection, frame)
+            }
+
+            CompanionProtocol.TYPE_RESUME_HELLO -> {
+                handleResumeHello(connection, frame)
+            }
+
+            CompanionProtocol.TYPE_RESUME_CONFIRM -> {
+                handleResumeConfirm(connection, frame)
             }
 
             CompanionProtocol.TYPE_ENCRYPTED -> {
@@ -500,12 +557,17 @@ class CompanionGateway(
             createdAt = now,
             expiresAt = expiresAt,
             lastSeenAt = now,
-            lastInboundCounter = 0L,
             isRevoked = false
         )
+        // Persist long-term pairingSecret in encrypted store; also bind it as initial connection session key
         keyStore.saveSessionKey(deviceId, derived.aesKey)
         deviceRepository.upsertDevice(device)
+        connection.sessionAesKey = derived.aesKey
+        connection.resetCounters()
         connection.authenticatedDeviceId = deviceId
+        connection.authenticatedAtMs = now
+        hasActivePairedDevicesCache = true
+        hasRevokedOrExpiredOnlyCache = false
         refreshConnectedState()
 
         val respPayload = PairResponsePayload(
@@ -527,6 +589,194 @@ class CompanionGateway(
         )
         sendRawWireFrame(connection, respFrame)
         logger.i(TAG, "Paired companion device '${device.name}' ($deviceId) from ${connection.origin}")
+    }
+
+    private suspend fun handleResumeHello(connection: CompanionConnection, frame: WireFrame) {
+        val req = frame.payload?.let { runCatching { json.decodeFromJsonElement<ResumeHelloPayload>(it) }.getOrNull() }
+        if (req == null || req.deviceId.isBlank() || req.clientNonce.isBlank()) {
+            sendPlainError(connection, "INVALID_RESUME", "Invalid resume.hello payload", fatal = true)
+            connection.close(4004, "Invalid resume.hello")
+            return
+        }
+        val decodedNonce = runCatching { Base64.getDecoder().decode(req.clientNonce) }.getOrNull()
+        if (decodedNonce == null || decodedNonce.size < 16) {
+            sendPlainError(connection, "INVALID_RESUME_NONCE", "Client nonce must be at least 16 bytes", fatal = true)
+            connection.close(4004, "Invalid resume nonce")
+            return
+        }
+
+        val now = nowMs()
+        if (isResumeRateLimited(req.deviceId, now)) {
+            sendPlainError(connection, "RATE_LIMITED", "Too many failed resume attempts", fatal = true)
+            connection.close(4008, "Resume rate limited")
+            return
+        }
+
+        val device = deviceRepository.getDevice(req.deviceId)
+        if (device == null) {
+            recordResumeFailure(req.deviceId, now)
+            sendPlainError(connection, "UNKNOWN_DEVICE", "Device is not paired", fatal = true)
+            connection.close(4003, "Unknown device")
+            return
+        }
+        if (device.isRevoked) {
+            sendPlainError(connection, "DEVICE_REVOKED", "Device access was revoked on Android", fatal = true)
+            connection.close(4001, "Device revoked")
+            return
+        }
+        if (now > device.expiresAt) {
+            sendPlainError(connection, "SESSION_EXPIRED", "Paired session expired; pair again on Android", fatal = true)
+            connection.close(4001, "Session expired")
+            return
+        }
+        if (device.origin != connection.origin) {
+            recordResumeFailure(req.deviceId, now)
+            sendPlainError(connection, "ORIGIN_MISMATCH", "Extension origin does not match paired device", fatal = true)
+            connection.close(4003, "Origin mismatch")
+            return
+        }
+
+        val pairingSecret = keyStore.getSessionKey(req.deviceId)
+        if (pairingSecret == null) {
+            sendPlainError(connection, "MISSING_SESSION_KEY", "Pairing secret missing; pair again", fatal = true)
+            connection.close(4001, "Missing session key")
+            return
+        }
+
+        val serverNonce = CompanionCrypto.randomBase64(16)
+        val serverProof = CompanionCrypto.computeResumeProof(
+            pairingSecret = pairingSecret,
+            roleLabel = "server",
+            deviceId = req.deviceId,
+            clientNonceB64 = req.clientNonce,
+            serverNonceB64 = serverNonce
+        )
+        connection.pendingResumeChallenge = PendingResumeChallenge(
+            deviceId = req.deviceId,
+            clientNonce = req.clientNonce,
+            serverNonce = serverNonce,
+            createdAtMs = now
+        )
+
+        val challengePayload = ResumeChallengePayload(
+            serverNonce = serverNonce,
+            serverProof = serverProof
+        )
+        sendRawWireFrame(
+            connection,
+            WireFrame(
+                type = CompanionProtocol.TYPE_RESUME_CHALLENGE,
+                requestId = frame.requestId,
+                timestampMs = now,
+                deviceId = req.deviceId,
+                payload = json.encodeToJsonElement(challengePayload) as JsonObject
+            )
+        )
+    }
+
+    private suspend fun handleResumeConfirm(connection: CompanionConnection, frame: WireFrame) {
+        val pending = connection.pendingResumeChallenge
+        connection.pendingResumeChallenge = null // Single-use challenge consumption
+        if (pending == null) {
+            sendPlainError(connection, "NO_RESUME_CHALLENGE", "No active resume challenge on connection", fatal = true)
+            connection.close(4005, "Missing resume challenge")
+            return
+        }
+        val req = frame.payload?.let { runCatching { json.decodeFromJsonElement<ResumeConfirmPayload>(it) }.getOrNull() }
+        if (req == null || req.clientProof.isBlank()) {
+            sendPlainError(connection, "INVALID_RESUME_CONFIRM", "Invalid resume.confirm payload", fatal = true)
+            connection.close(4004, "Invalid resume confirm")
+            return
+        }
+
+        val now = nowMs()
+        if (now - pending.createdAtMs > 30_000L) {
+            sendPlainError(connection, "RESUME_CHALLENGE_EXPIRED", "Resume challenge timed out", fatal = true)
+            connection.close(4005, "Resume challenge expired")
+            return
+        }
+        if (isResumeRateLimited(pending.deviceId, now)) {
+            sendPlainError(connection, "RATE_LIMITED", "Too many failed resume attempts", fatal = true)
+            connection.close(4008, "Resume rate limited")
+            return
+        }
+
+        val device = deviceRepository.getDevice(pending.deviceId)
+        if (device == null || device.isRevoked || now > device.expiresAt || device.origin != connection.origin) {
+            val code = when {
+                device == null -> "UNKNOWN_DEVICE"
+                device.isRevoked -> "DEVICE_REVOKED"
+                now > device.expiresAt -> "SESSION_EXPIRED"
+                else -> "ORIGIN_MISMATCH"
+            }
+            sendPlainError(connection, code, "Device cannot resume session", fatal = true)
+            connection.close(4001, code)
+            return
+        }
+
+        val pairingSecret = keyStore.getSessionKey(pending.deviceId)
+        if (pairingSecret == null) {
+            sendPlainError(connection, "MISSING_SESSION_KEY", "Pairing secret missing; pair again", fatal = true)
+            connection.close(4001, "Missing session key")
+            return
+        }
+
+        val expectedClientProof = CompanionCrypto.computeResumeProof(
+            pairingSecret = pairingSecret,
+            roleLabel = "client",
+            deviceId = pending.deviceId,
+            clientNonceB64 = pending.clientNonce,
+            serverNonceB64 = pending.serverNonce
+        )
+        if (!CompanionCrypto.constantTimeEquals(req.clientProof, expectedClientProof)) {
+            recordResumeFailure(pending.deviceId, now)
+            sendPlainError(connection, "RESUME_PROOF_INVALID", "Client resume proof verification failed", fatal = true)
+            connection.close(4003, "Invalid resume proof")
+            return
+        }
+
+        clearResumeFailures(pending.deviceId)
+        val ephemeralKey = CompanionCrypto.derivePerConnectionSessionKey(
+            pairingSecret = pairingSecret,
+            clientNonceB64 = pending.clientNonce,
+            serverNonceB64 = pending.serverNonce
+        )
+        connection.sessionAesKey = ephemeralKey
+        connection.resetCounters()
+        connection.authenticatedDeviceId = pending.deviceId
+        connection.authenticatedAtMs = now
+        hasActivePairedDevicesCache = true
+        deviceRepository.updateActivity(pending.deviceId, now)
+        refreshConnectedState()
+
+        val scopes = deviceRepository.parseScopes(device.scopesJson)
+        val helloAck = HelloPayload(
+            clientName = device.name,
+            serverName = "NEMO AI Companion",
+            pairedDeviceId = device.id,
+            authenticated = true,
+            grantedScopes = scopes.map { it.wireName }.sorted()
+        )
+        sendEncryptedMessage(
+            connection = connection,
+            deviceId = device.id,
+            type = CompanionProtocol.TYPE_HELLO,
+            payload = json.encodeToJsonElement(helloAck) as JsonObject,
+            requestId = frame.requestId
+        )
+        pushTaskAndSessionSnapshot(connection, device.id, scopes, frame.requestId)
+
+        // B2: Re-query any still-pending in-flight tool calls on the resumed connection
+        pendingToolCalls.keys.toList().forEach { callId ->
+            sendEncryptedMessage(
+                connection = connection,
+                deviceId = device.id,
+                type = CompanionProtocol.TYPE_TOOL_QUERY,
+                payload = json.encodeToJsonElement(ToolQueryPayload(callId = callId)) as JsonObject,
+                requestId = callId
+            )
+        }
+        logger.i(TAG, "Resumed companion device '${device.name}' (${device.id}) with fresh ephemeral session key")
     }
 
     private suspend fun handleEncryptedEnvelope(connection: CompanionConnection, envelope: WireFrame) {
@@ -563,56 +813,79 @@ class CompanionGateway(
             return
         }
 
-        val sessionKey = keyStore.getSessionKey(deviceId)
-        if (sessionKey == null) {
-            sendPlainError(connection, "MISSING_SESSION_KEY", "Session key missing; pair again", fatal = true)
-            connection.close(4001, "Missing session key")
+        // Strict per-connection key & authentication enforcement: old keys / unresumed sockets are rejected
+        val sessionKey = connection.sessionAesKey
+        if (sessionKey == null || connection.authenticatedDeviceId != deviceId) {
+            sendPlainError(connection, "RESUME_REQUIRED", "Session resume handshake required on this connection", fatal = true)
+            connection.close(4003, "Resume required")
             return
         }
 
-        val lock = deviceCounterLocks.computeIfAbsent(deviceId) { Any() }
-        val decryptedPlaintext = synchronized(lock) {
-            // Re-read authoritative counter from memory/DB if needed; check strict monotonic > lastInboundCounter
-            val latestCounter = latestSeenCounter[deviceId] ?: device.lastInboundCounter
-            if (counter <= latestCounter) {
-                sendPlainError(
-                    connection,
-                    "REPLAY_REJECTED",
-                    "Message nonce counter $counter <= $latestCounter (replay rejected)",
-                    fatal = true
-                )
-                connection.close(4006, "Replay rejected")
-                return
+        var errorCode: String? = null
+        var errorMsg: String? = null
+        var closeCode = 4003
+        val decryptedPlaintext: String? = connection.withInboundCounterCheck(
+            counter = counter,
+            onReplay = { latestCounter ->
+                errorCode = "REPLAY_REJECTED"
+                errorMsg = "Message nonce counter $counter <= $latestCounter (replay rejected)"
+                closeCode = 4006
+                null
+            },
+            onAccept = {
+                val aad = CompanionCrypto.buildAad(CompanionProtocol.VERSION, deviceId, "c2s", counter)
+                try {
+                    CompanionCrypto.decryptAesGcm(sessionKey, iv, ciphertext, aad).toString(Charsets.UTF_8)
+                } catch (_: Exception) {
+                    errorCode = "DECRYPT_FAILED"
+                    errorMsg = "AEAD verification failed"
+                    closeCode = 4003
+                    null
+                }
             }
-            val aad = CompanionCrypto.buildAad(CompanionProtocol.VERSION, deviceId, "c2s", counter)
-            val plainBytes = try {
-                CompanionCrypto.decryptAesGcm(sessionKey, iv, ciphertext, aad)
-            } catch (e: Exception) {
-                sendPlainError(connection, "DECRYPT_FAILED", "AEAD verification failed", fatal = true)
-                connection.close(4003, "Decrypt failed")
-                return
-            }
-            latestSeenCounter[deviceId] = counter
-            plainBytes.toString(Charsets.UTF_8)
+        )
+        if (decryptedPlaintext == null) {
+            sendPlainError(connection, errorCode ?: "DECRYPT_FAILED", errorMsg ?: "Encrypted frame rejected", fatal = true)
+            connection.close(closeCode, errorMsg ?: "Rejected")
+            return
         }
 
-        deviceRepository.updateActivity(deviceId, now, counter)
-        if (connection.authenticatedDeviceId != deviceId) {
-            connection.authenticatedDeviceId = deviceId
-            refreshConnectedState()
-        }
+        deviceRepository.updateActivity(deviceId, now)
 
         val inner = runCatching { json.decodeFromString<WireFrame>(decryptedPlaintext) }.getOrNull()
         if (inner == null) {
             sendEncryptedError(connection, deviceId, "INVALID_INNER_JSON", "Malformed decrypted message", envelope.requestId)
             return
         }
-        val refreshedDevice = deviceRepository.getDevice(deviceId) ?: return
-        val scopes = deviceRepository.parseScopes(refreshedDevice.scopesJson)
-        dispatchAuthenticatedMessage(connection, refreshedDevice, scopes, inner)
+        val scopes = deviceRepository.parseScopes(device.scopesJson)
+        dispatchAuthenticatedMessage(connection, device, scopes, inner)
     }
 
-    private val latestSeenCounter = ConcurrentHashMap<String, Long>()
+    private fun isResumeRateLimited(deviceId: String, now: Long): Boolean {
+        synchronized(resumeRateLock) {
+            val q = resumeFailures[deviceId] ?: return false
+            while (q.isNotEmpty() && now - q.first() > RESUME_RATE_WINDOW_MS) {
+                q.removeFirst()
+            }
+            return q.size >= MAX_FAILED_RESUMES_PER_WINDOW
+        }
+    }
+
+    private fun recordResumeFailure(deviceId: String, now: Long) {
+        synchronized(resumeRateLock) {
+            val q = resumeFailures.getOrPut(deviceId) { ArrayDeque() }
+            while (q.isNotEmpty() && now - q.first() > RESUME_RATE_WINDOW_MS) {
+                q.removeFirst()
+            }
+            q.addLast(now)
+        }
+    }
+
+    private fun clearResumeFailures(deviceId: String) {
+        synchronized(resumeRateLock) {
+            resumeFailures.remove(deviceId)
+        }
+    }
 
     private suspend fun dispatchAuthenticatedMessage(
         connection: CompanionConnection,
@@ -747,7 +1020,11 @@ class CompanionGateway(
             CompanionProtocol.TYPE_TOOL_RESULT -> {
                 val res = msg.payload?.let { runCatching { json.decodeFromJsonElement<ToolResultPayload>(it) }.getOrNull() }
                 if (res != null && res.callId.isNotBlank()) {
-                    pendingToolCalls.remove(res.callId)?.complete(res)
+                    if (res.inFlight) {
+                        logger.i(TAG, "Companion reports callId=${res.callId} still in flight")
+                    } else {
+                        pendingToolCalls.remove(res.callId)?.deferred?.complete(res)
+                    }
                 }
             }
 
@@ -894,15 +1171,39 @@ class CompanionGateway(
 
     private fun refreshConnectedState() {
         val ws = serverRef.get()
-        val ids = ws?.activeConnections()
-            ?.filter { !it.isClosed && it.authenticatedDeviceId != null }
-            ?.mapNotNull { it.authenticatedDeviceId }
-            ?.toSet()
-            ?: emptySet()
-        _serverStatus.value = _serverStatus.value.copy(
+        val activeConns = ws?.activeConnections()
+            ?.filter { !it.isClosed && it.authenticatedDeviceId != null && it.sessionAesKey != null }
+            .orEmpty()
+        val ids = activeConns.mapNotNull { it.authenticatedDeviceId }.toSet()
+        val sinceMs = activeConns.mapNotNull { it.authenticatedAtMs }.minOrNull()
+        val cur = _serverStatus.value
+        _serverStatus.value = cur.copy(
             connectedDeviceCount = ids.size,
-            connectedDeviceIds = ids
+            connectedDeviceIds = ids,
+            connectedSinceMs = sinceMs,
+            statusLabel = computeStatusLabel(cur.state, ids, sinceMs, cur.lastError)
         )
+    }
+
+    private fun computeStatusLabel(
+        state: CompanionServerState,
+        connectedIds: Set<String>,
+        connectedSinceMs: Long?,
+        lastError: String?
+    ): String {
+        if (state == CompanionServerState.ERROR) return "Error: ${lastError ?: "Server failure"}"
+        if (state == CompanionServerState.OFF) return "Disconnected"
+        if (connectedIds.isNotEmpty()) {
+            val formatted = connectedSinceMs?.let {
+                SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(it))
+            }
+            return if (formatted != null) "Connected (since $formatted)" else "Connected"
+        }
+        return when {
+            hasActivePairedDevicesCache -> "Waiting for browser"
+            hasRevokedOrExpiredOnlyCache -> "Needs re-pairing"
+            else -> "Disconnected"
+        }
     }
 
     private fun sendScopeDenied(
@@ -947,7 +1248,7 @@ class CompanionGateway(
         payload: JsonObject,
         requestId: String? = null
     ): Boolean {
-        val key = keyStore.getSessionKey(deviceId) ?: return false
+        val key = connection.sessionAesKey ?: return false
         val inner = WireFrame(
             protocolVersion = CompanionProtocol.VERSION,
             type = type,
@@ -1030,6 +1331,8 @@ class CompanionGateway(
 
     companion object {
         private const val TAG = "CompanionGateway"
+        private const val RESUME_RATE_WINDOW_MS = 60_000L
+        private const val MAX_FAILED_RESUMES_PER_WINDOW = 5
         private val NVAPI_DETECT = Regex("nvapi-[A-Za-z0-9_\\-]{8,}")
     }
 }

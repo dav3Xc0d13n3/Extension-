@@ -1,9 +1,11 @@
 package com.example.ui
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.BuildConfig
 import com.example.accessibility.AccessibilityController
 import com.example.agent.AgentEngine
 import com.example.agent.StreamingAgentState
@@ -33,6 +35,8 @@ import com.example.data.TaskStep
 import com.example.data.TaskUsageSummary
 import com.example.data.UsageRecord
 import com.example.data.UsageRepository
+import com.example.settings.BrowserLinkPreference
+import com.example.settings.CrashHandler
 import com.example.settings.LogEntry
 import com.example.settings.ProviderSettings
 import com.example.settings.SafeLogger
@@ -43,6 +47,9 @@ import com.example.tasks.TaskCoordinator
 import com.example.voice.VoiceInputController
 import com.example.voice.VoiceInputState
 import com.example.voice.VoiceOutputController
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -190,6 +197,9 @@ class NemoViewModel(
     private val _securityFeedback = MutableStateFlow<String?>(null)
     val securityFeedback: StateFlow<String?> = _securityFeedback.asStateFlow()
 
+    private val _pendingCrashRecoveryNotice = MutableStateFlow(false)
+    val pendingCrashRecoveryNotice: StateFlow<Boolean> = _pendingCrashRecoveryNotice.asStateFlow()
+
     fun selectTask(taskId: Long) {
         _selectedTaskId.value = taskId
     }
@@ -200,6 +210,24 @@ class NemoViewModel(
 
     fun clearSecurityFeedback() {
         _securityFeedback.value = null
+    }
+
+    fun checkCrashRecoveryFlag(context: Context) {
+        if (CrashHandler.consumeCrashFlag(context)) {
+            _pendingCrashRecoveryNotice.value = true
+        }
+    }
+
+    fun dismissCrashRecoveryNotice() {
+        _pendingCrashRecoveryNotice.value = false
+    }
+
+    fun readLastCrashReport(context: Context): String? = CrashHandler.readLastCrashReport(context)
+
+    fun clearLastCrashReport(context: Context) {
+        CrashHandler.clearCrashReport(context)
+        _pendingCrashRecoveryNotice.value = false
+        _securityFeedback.value = "Crash report cleared."
     }
 
     fun refreshAccessibilityStatus() {
@@ -297,6 +325,25 @@ class NemoViewModel(
     fun submitConfirmation(taskId: Long, approved: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             taskCoordinator.submitConfirmation(taskId, approved)
+        }
+    }
+
+    fun approvePlan(taskId: Long, editedSteps: List<Pair<String, String>>? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            taskCoordinator.approvePlan(taskId, editedSteps)
+        }
+    }
+
+    fun cancelPlan(taskId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            taskCoordinator.cancelPlan(taskId)
+        }
+    }
+
+    fun pauseAllTasks() {
+        voiceOutputController.stopSpeaking()
+        viewModelScope.launch(Dispatchers.IO) {
+            taskCoordinator.pauseAllTasks("Paused everything by user")
         }
     }
 
@@ -469,6 +516,83 @@ class NemoViewModel(
         }
     }
 
+    fun updateVoicePreferences(
+        voiceEnabled: Boolean,
+        progressEnabled: Boolean,
+        finalReportOnly: Boolean,
+        speechRate: Float,
+        speakInBackground: Boolean
+    ) {
+        settingsStore.updateVoicePreferences(
+            voiceEnabled = voiceEnabled,
+            progressEnabled = progressEnabled,
+            finalReportOnly = finalReportOnly,
+            speechRate = speechRate,
+            speakInBackground = speakInBackground
+        )
+        if (!voiceEnabled) {
+            voiceOutputController.stopSpeaking()
+        }
+        _securityFeedback.value = "Voice preferences saved."
+    }
+
+    fun updateAgentSafetySettings(
+        maxIterationsPerTask: Int,
+        openLinksIn: BrowserLinkPreference,
+        askBeforeRunningPlans: Boolean,
+        companionAllowWebViewFallback: Boolean
+    ) {
+        settingsStore.updateAgentSafetySettings(
+            maxIterationsPerTask = maxIterationsPerTask,
+            openLinksIn = openLinksIn,
+            askBeforeRunningPlans = askBeforeRunningPlans,
+            companionAllowWebViewFallback = companionAllowWebViewFallback
+        )
+        _securityFeedback.value = "Agent & browser safety settings saved."
+    }
+
+    fun updateAccessibilityAllowlist(packages: Set<String>) {
+        settingsStore.updateAccessibilityAllowlist(packages)
+        _securityFeedback.value = if (packages.isEmpty()) {
+            "Accessibility allowlist cleared (all non-sensitive apps allowed)."
+        } else {
+            "Accessibility allowlist saved (${packages.size} app(s))."
+        }
+    }
+
+    fun updateDailyUsageCaps(dailyRequestCap: Int, dailyTokenCap: Int) {
+        settingsStore.updateDailyUsageCaps(dailyRequestCap, dailyTokenCap)
+        _securityFeedback.value = "Daily usage caps saved."
+    }
+
+    fun updateOnboardingState(completed: Boolean, step: Int) {
+        settingsStore.updateOnboardingState(completed, step)
+    }
+
+    fun exportSettingsJsonWithoutSecrets(): String = settingsStore.exportSettingsJsonWithoutSecrets()
+
+    fun importSettingsJson(rawJson: String): Boolean {
+        val result = settingsStore.importSettingsJson(rawJson)
+        return result.fold(
+            onSuccess = {
+                val updated = settingsStore.settings.value
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (updated.companionEnabled) {
+                        companionGateway.startServer(updated.companionPort, updated.companionAllowLan)
+                    } else {
+                        companionGateway.stopServer()
+                    }
+                }
+                _securityFeedback.value = "Settings imported (API key & pairing secrets preserved locally)."
+                true
+            },
+            onFailure = { err ->
+                _securityFeedback.value = "Import failed: ${err.message ?: "invalid JSON"}"
+                false
+            }
+        )
+    }
+
     fun updateNotificationSettings(
         notificationsEnabled: Boolean,
         notifyAttention: Boolean,
@@ -509,6 +633,34 @@ class NemoViewModel(
         }
     }
 
+    fun exportTaskTrace(task: AgentTask, steps: List<TaskStep>, events: List<TaskEvent>): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val raw = buildString {
+            appendLine("NEMO AI Execution Trace — Task #${task.id}")
+            appendLine("Status: ${task.status} • Phase: ${task.currentPhase}")
+            appendLine("Model: ${task.modelId} • Req: ${task.usedRequests}/${task.maxRequests} • Tok: ${task.usedTokens}/${task.maxTokens}")
+            appendLine("Goal: ${task.goal}")
+            appendLine()
+            appendLine("=== Steps (${steps.size}) ===")
+            steps.forEach { step ->
+                val doneAt = step.completedAt?.let { fmt.format(Date(it)) } ?: "-"
+                appendLine("#${step.stepIndex + 1} [${step.status}/${step.outcomeState}] ${step.title} (at $doneAt)")
+                if (!step.toolName.isNullOrBlank()) {
+                    appendLine("  tool: ${step.toolName} args=${step.redactedArgs.ifBlank { "{}" }}")
+                }
+                if (!step.toolOutput.isNullOrBlank()) {
+                    appendLine("  output: ${step.toolOutput.take(500)}")
+                }
+            }
+            appendLine()
+            appendLine("=== Events (${events.size}) ===")
+            events.forEach { ev ->
+                appendLine("${fmt.format(Date(ev.timestamp))} [${ev.eventType}] ${ev.title}: ${ev.detail}")
+            }
+        }
+        return safeLogger.redact(raw)
+    }
+
     fun exportRedactedLogs(): String {
         val current = settings.value
         val health = when (val state = apiHealthState.value) {
@@ -519,7 +671,7 @@ class NemoViewModel(
         return safeLogger.exportRedactedLogs(
             headerLines = listOf(
                 "NEMO AI Diagnostics Export",
-                "App Version: 1.0 (Stage 3)",
+                "App Version: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                 "Base URL: ${current.baseUrl}",
                 "Model: ${current.selectedModel.ifBlank { "(none)" }}",
                 "API Health: $health",

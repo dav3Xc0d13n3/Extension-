@@ -106,6 +106,7 @@ object CompanionCrypto {
     private const val GCM_IV_BYTES = 12
     private val HKDF_INFO_AES = "nemo-ai-companion-aes-gcm-v1".toByteArray(Charsets.UTF_8)
     private val HKDF_INFO_PROOF = "nemo-ai-companion-proof-v1".toByteArray(Charsets.UTF_8)
+    private val HKDF_INFO_SESSION = "nemo-session-v1".toByteArray(Charsets.UTF_8)
     private val random = SecureRandom()
 
     fun generateEightDigitCode(): String {
@@ -185,6 +186,29 @@ object CompanionCrypto {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(proofKey, "HmacSHA256"))
         val data = "pair-confirm|$clientPublicKeySpki|$serverPublicKeySpki".toByteArray(Charsets.UTF_8)
+        return Base64.getEncoder().encodeToString(mac.doFinal(data))
+    }
+
+    fun derivePerConnectionSessionKey(
+        pairingSecret: ByteArray,
+        clientNonceB64: String,
+        serverNonceB64: String
+    ): ByteArray {
+        val saltInput = "resume|$clientNonceB64|$serverNonceB64".toByteArray(Charsets.UTF_8)
+        val salt = MessageDigest.getInstance("SHA-256").digest(saltInput)
+        return hkdfSha256(ikm = pairingSecret, salt = salt, info = HKDF_INFO_SESSION, length = 32)
+    }
+
+    fun computeResumeProof(
+        pairingSecret: ByteArray,
+        roleLabel: String,
+        deviceId: String,
+        clientNonceB64: String,
+        serverNonceB64: String
+    ): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(pairingSecret, "HmacSHA256"))
+        val data = "resume-proof|$roleLabel|$deviceId|$clientNonceB64|$serverNonceB64".toByteArray(Charsets.UTF_8)
         return Base64.getEncoder().encodeToString(mac.doFinal(data))
     }
 

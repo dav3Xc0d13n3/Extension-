@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 data class StreamingAgentState(
     val activeTaskId: Long? = null,
@@ -215,13 +217,19 @@ class AgentEngine(
         }
 
         try {
-            // Check budgets immediately on entry/resume
-            if (!checkBudget(task, conversation, progressListener)) return
+            // Check budgets & daily usage caps immediately on entry/resume
+            if (!checkBudget(task, conversation, settings, progressListener)) return
+
+            // If paused waiting for user plan approval, keep paused until approved
+            if (task.planApprovalPending) {
+                clearStreamingState()
+                return
+            }
 
             // 1. PLAN PHASE (only once up-front if planJson is not yet created)
             if (task.planJson.isNullOrBlank()) {
                 if (abortIfSignaled(task, conversation, progressListener)) return
-                if (!checkBudget(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, settings, progressListener)) return
 
                 task = task.copy(status = TaskStatus.PLANNING, currentPhase = StepPhase.PLAN)
                 taskRepository.updateTask(task)
@@ -291,10 +299,22 @@ class AgentEngine(
                 val planSummary = parsedPlan?.plan_summary?.ifBlank { null }
                     ?: "Created ${steps.size}-step execution plan."
                 val serializedConv = json.encodeToString(conversation)
+                val needsPlanApproval = settings.askBeforeRunningPlans &&
+                    !task.confirmationDecision.equals("APPROVED", ignoreCase = true)
+
                 task = task.copy(
-                    status = TaskStatus.RUNNING,
+                    status = if (needsPlanApproval) TaskStatus.WAITING_FOR_USER else TaskStatus.RUNNING,
                     currentPhase = StepPhase.SAVE,
                     planJson = json.encodeToString(steps.map { it.title }),
+                    planApprovalPending = needsPlanApproval,
+                    pendingConfirmationPrompt = if (needsPlanApproval) {
+                        "Approve ${steps.size}-step execution plan for '${task.goal.take(60)}'?"
+                    } else null,
+                    pendingConfirmationAction = if (needsPlanApproval) {
+                        steps.joinToString("\n") { "${it.stepIndex + 1}. ${it.title}" }
+                    } else null,
+                    pendingConfirmationRisk = if (needsPlanApproval) "PLAN" else null,
+                    pendingConfirmationActionKey = if (needsPlanApproval) "plan_approval" else null,
                     totalSteps = steps.size,
                     currentStepIndex = 0,
                     conversationJson = serializedConv
@@ -316,7 +336,18 @@ class AgentEngine(
                     usedTokens = task.usedTokens,
                     elapsedDurationMs = task.elapsedDurationMs
                 )
-                if (!checkBudget(task, conversation, progressListener)) return
+                if (needsPlanApproval) {
+                    progressListener?.onProgressChanged(task, StepPhase.PLAN, "Awaiting plan approval")
+                    notificationSink.showAttentionNotification(
+                        taskId = taskId,
+                        title = "NEMO AI Plan Ready for Review",
+                        message = "Review and approve ${steps.size}-step plan for '${task.goal.take(60)}'",
+                        withApproveDenyActions = true
+                    )
+                    clearStreamingState()
+                    return
+                }
+                if (!checkBudget(task, conversation, settings, progressListener)) return
             }
 
             // Ensure conversation has system & user context if resuming from edge state
@@ -331,15 +362,45 @@ class AgentEngine(
                 )
             }
 
+            // Seed duplicate guard from already-COMPLETED steps persisted in Room
+            val succeededCallSignatures = mutableMapOf<String, String>()
+            taskRepository.getSteps(taskId)
+                .filter { it.status == StepStatus.COMPLETED && !it.toolName.isNullOrBlank() }
+                .forEach { completedStep ->
+                    val sig = canonicalToolSignature(
+                        toolName = completedStep.toolName!!,
+                        rawArgsJson = completedStep.toolInputJson.orEmpty()
+                    )
+                    succeededCallSignatures[sig] = completedStep.toolOutput.orEmpty()
+                }
+
             // 2. EXECUTE -> OBSERVE -> VERIFY -> SAVE LOOP
             var noToolNudges = 0
+            var iterationsUsed = 0
+            var consecutiveNoProgressCalls = 0
+            val maxIterations = minOf(task.maxIterations, settings.maxIterationsPerTask).coerceIn(1, 100)
+
             while (true) {
                 coroutineContext.ensureActive()
                 if (abortIfSignaled(task, conversation, progressListener)) return
-                if (!checkBudget(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, settings, progressListener)) return
+
+                if (iterationsUsed >= maxIterations) {
+                    pauseForAttention(
+                        task = task,
+                        conversation = conversation,
+                        prompt = "Reached maximum iterations ($maxIterations) for this task. Review the Trace tab or raise Max Iterations in Settings.",
+                        progressListener = progressListener
+                    )
+                    return
+                }
+                iterationsUsed++
+
+                // Re-inject latest COMPLETED / PENDING plan status BEFORE every model call
+                val currentSteps = taskRepository.getSteps(taskId)
+                syncPlanStatusIntoConversation(conversation, currentSteps)
 
                 // Context compaction before LLM call
-                val currentSteps = taskRepository.getSteps(taskId)
                 val compaction = contextManager.compactIfNeeded(
                     taskId = taskId,
                     goal = task.goal,
@@ -349,7 +410,8 @@ class AgentEngine(
                         "Requests ${task.usedRequests}/${task.maxRequests}",
                         "Tokens ${task.usedTokens}/${task.maxTokens}",
                         "Retries ${task.usedRetries}/${task.maxRetries}",
-                        "Replans ${task.replanCount}/${task.maxReplans}"
+                        "Replans ${task.replanCount}/${task.maxReplans}",
+                        "Iteration $iterationsUsed/$maxIterations"
                     ),
                     unresolvedDecisions = listOfNotNull(task.pendingConfirmationPrompt),
                     thresholdTokens = settings.contextSummaryThresholdTokens,
@@ -434,6 +496,16 @@ class AgentEngine(
 
                 if (result.toolCalls.isEmpty()) {
                     noToolNudges++
+                    consecutiveNoProgressCalls++
+                    if (consecutiveNoProgressCalls >= 2) {
+                        pauseForAttention(
+                            task = task,
+                            conversation = conversation,
+                            prompt = "Paused after $consecutiveNoProgressCalls consecutive turns without tool progress.",
+                            progressListener = progressListener
+                        )
+                        return
+                    }
                     if (noToolNudges >= 3) {
                         failTask(
                             task,
@@ -449,13 +521,14 @@ class AgentEngine(
                         )
                     )
                     task = saveLoopCheckpoint(task, conversation, StepPhase.SAVE, "Waiting for tool action")
-                    if (!checkBudget(task, conversation, progressListener)) return
+                    if (!checkBudget(task, conversation, settings, progressListener)) return
                     continue
                 }
 
                 noToolNudges = 0
                 var pendingFinishSummary: String? = null
                 var pendingFinishNotes: String? = null
+                var turnMadeProgress = false
 
                 for (toolCall in result.toolCalls) {
                     if (abortIfSignaled(task, conversation, progressListener)) return
@@ -466,21 +539,47 @@ class AgentEngine(
                         activeToolName = toolCall.name
                     )
 
+                    val callSignature = canonicalToolSignature(toolCall.name, toolCall.argumentsJson)
+                    val priorOutput = succeededCallSignatures[callSignature]
+                    if (priorOutput != null) {
+                        val duplicateMsg = "already done: '${toolCall.name}' with identical arguments already succeeded earlier in this task. Move to the next pending step or call finish_task."
+                        conversation.add(
+                            ChatMessageDto(
+                                role = "tool",
+                                name = toolCall.name,
+                                toolCallId = toolCall.id,
+                                content = duplicateMsg
+                            )
+                        )
+                        taskRepository.logEvent(
+                            taskId = taskId,
+                            eventType = "DUPLICATE_GUARD",
+                            title = "Blocked duplicate: ${toolCall.name}",
+                            detail = logger.redact(callSignature)
+                        )
+                        continue
+                    }
+
+                    val redactedArgs = logger.redact(toolCall.argumentsJson)
                     taskRepository.logEvent(
                         taskId = taskId,
                         eventType = "TOOL_CALL",
                         title = "Tool: ${toolCall.name}",
-                        detail = toolCall.argumentsJson
+                        detail = redactedArgs
                     )
 
                     val planSteps = taskRepository.getSteps(taskId)
-                    val activePlanStep = planSteps.getOrNull(task.currentStepIndex)
+                    val activePlanStep = planSteps.firstOrNull {
+                        it.phase == StepPhase.EXECUTE && (it.status == StepStatus.PENDING || it.status == StepStatus.RUNNING)
+                    } ?: planSteps.getOrNull(task.currentStepIndex)
+
                     if (activePlanStep != null) {
                         taskRepository.updateStep(
                             activePlanStep.copy(
                                 status = StepStatus.RUNNING,
                                 toolName = toolCall.name,
                                 toolInputJson = toolCall.argumentsJson,
+                                redactedArgs = redactedArgs,
                                 startedAt = activePlanStep.startedAt ?: nowMs()
                             )
                         )
@@ -495,7 +594,8 @@ class AgentEngine(
                         com.example.tools.ToolResult(
                             success = false,
                             output = "Tool call parse error for '${toolCall.name}': ${toolCall.parseError}",
-                            isError = true
+                            isError = true,
+                            outcomeState = "FAILED"
                         )
                     } else {
                         toolRegistry.executeTool(
@@ -524,20 +624,30 @@ class AgentEngine(
                     task = task.copy(currentPhase = StepPhase.OBSERVE)
                     progressListener?.onProgressChanged(task, StepPhase.OBSERVE, "Observed ${toolCall.name}")
 
+                    val redactedToolOutput = logger.redact(toolResult.output)
                     conversation.add(
                         ChatMessageDto(
                             role = "tool",
                             name = toolCall.name,
                             toolCallId = toolCall.id,
-                            content = toolResult.output
+                            content = redactedToolOutput
                         )
                     )
+                    val resolvedOutcome = toolResult.outcomeState
+                        ?: if (toolResult.success) "EXECUTED" else "FAILED"
                     taskRepository.logEvent(
                         taskId = taskId,
                         eventType = "TOOL_RESULT",
-                        title = "${toolCall.name} (${if (toolResult.success) "OK" else "ERROR"})",
-                        detail = toolResult.output
+                        title = "${toolCall.name} ($resolvedOutcome)",
+                        detail = redactedToolOutput
                     )
+
+                    if (toolResult.success && !toolResult.requiresUserAction) {
+                        succeededCallSignatures[callSignature] = redactedToolOutput
+                        turnMadeProgress = true
+                    } else if (!toolResult.success && !toolResult.requiresUserAction) {
+                        succeededCallSignatures.remove(callSignature)
+                    }
 
                     if (activePlanStep != null && !toolResult.requiresUserAction) {
                         val stepSucceeded = toolResult.success
@@ -546,7 +656,9 @@ class AgentEngine(
                                 status = if (stepSucceeded) StepStatus.COMPLETED else StepStatus.FAILED,
                                 toolName = toolCall.name,
                                 toolInputJson = toolCall.argumentsJson,
-                                toolOutput = toolResult.output,
+                                redactedArgs = redactedArgs,
+                                toolOutput = redactedToolOutput,
+                                outcomeState = resolvedOutcome,
                                 completedAt = nowMs()
                             )
                         )
@@ -558,9 +670,10 @@ class AgentEngine(
                             voiceOutput?.narrateVerifiedStep(
                                 stepTitle = activePlanStep.title,
                                 stepVerified = true,
-                                settings = settings
+                                settings = settings,
+                                eventId = "step_${taskId}_${activePlanStep.id}"
                             )
-                            val nextIdx = (task.currentStepIndex + 1).coerceAtMost((task.totalSteps - 1).coerceAtLeast(0))
+                            val nextIdx = (activePlanStep.stepIndex + 1).coerceAtMost((task.totalSteps - 1).coerceAtLeast(0))
                             task = task.copy(currentStepIndex = nextIdx)
                         }
                     }
@@ -676,7 +789,7 @@ class AgentEngine(
                                 )
                             )
                         }
-                        if (!checkBudget(task, conversation, progressListener)) return
+                        if (!checkBudget(task, conversation, settings, progressListener)) return
                     }
 
                     if (toolResult.finishSummary != null) {
@@ -685,12 +798,27 @@ class AgentEngine(
                     }
                 }
 
+                if (turnMadeProgress) {
+                    consecutiveNoProgressCalls = 0
+                } else {
+                    consecutiveNoProgressCalls++
+                    if (consecutiveNoProgressCalls >= 2) {
+                        pauseForAttention(
+                            task = task,
+                            conversation = conversation,
+                            prompt = "Paused after 2 consecutive calls without progress (repeated or failing tool calls). Review the Trace tab before resuming.",
+                            progressListener = progressListener
+                        )
+                        return
+                    }
+                }
+
                 _streamingState.value = _streamingState.value.copy(activeToolName = null)
 
                 // VERIFY PHASE (mandatory after finish_task before COMPLETED)
                 if (pendingFinishSummary != null) {
                     if (abortIfSignaled(task, conversation, progressListener)) return
-                    if (!checkBudget(task, conversation, progressListener)) return
+                    if (!checkBudget(task, conversation, settings, progressListener)) return
 
                     task = task.copy(currentPhase = StepPhase.VERIFY)
                     taskRepository.updateTask(task)
@@ -751,7 +879,8 @@ class AgentEngine(
                             description = "Verify task completion against original goal",
                             status = if (verified) StepStatus.COMPLETED else StepStatus.FAILED,
                             toolName = "verify",
-                            toolOutput = verifyNotes,
+                            toolOutput = logger.redact(verifyNotes),
+                            outcomeState = if (verified) "VERIFIED" else "FAILED",
                             startedAt = verifyStart,
                             completedAt = nowMs()
                         )
@@ -760,7 +889,7 @@ class AgentEngine(
                         taskId = taskId,
                         eventType = "VERIFY",
                         title = if (verified) "Verification PASSED" else "Verification FAILED",
-                        detail = verifyNotes
+                        detail = logger.redact(verifyNotes)
                     )
 
                     if (verified) {
@@ -768,7 +897,7 @@ class AgentEngine(
                         allSteps.filter { it.status == StepStatus.PENDING || it.status == StepStatus.RUNNING }
                             .forEach { pending ->
                                 taskRepository.updateStep(
-                                    pending.copy(status = StepStatus.COMPLETED, completedAt = nowMs())
+                                    pending.copy(status = StepStatus.COMPLETED, outcomeState = "VERIFIED", completedAt = nowMs())
                                 )
                             }
                         val serializedConv = json.encodeToString(conversation)
@@ -801,12 +930,15 @@ class AgentEngine(
                         voiceOutput?.narrateTaskCompletion(
                             summary = pendingFinishSummary,
                             taskVerified = true,
-                            settings = settings
+                            settings = settings,
+                            eventId = "complete_${taskId}"
                         )
                         progressListener?.onProgressChanged(task, StepPhase.SAVE, "Completed")
                         clearStreamingState()
                         return
                     } else {
+                        // Allow finish_task to be re-invoked after verification failure
+                        succeededCallSignatures.keys.removeAll { it.startsWith("finish_task:") }
                         conversation.add(
                             ChatMessageDto(
                                 role = "user",
@@ -823,7 +955,7 @@ class AgentEngine(
                     phase = StepPhase.SAVE,
                     summary = "Completed execute/observe cycle (step ${task.currentStepIndex + 1})"
                 )
-                if (!checkBudget(task, conversation, progressListener)) return
+                if (!checkBudget(task, conversation, settings, progressListener)) return
             }
         } catch (e: TaskInterruptedException) {
             if (e.targetStatus == TaskStatus.CANCELLED) {
@@ -957,7 +1089,7 @@ class AgentEngine(
                     return null
                 }
 
-                if (!checkBudget(currentTask, conversation, progressListener)) {
+                if (!checkBudget(currentTask, conversation, settings, progressListener)) {
                     return null
                 }
 
@@ -1164,8 +1296,10 @@ class AgentEngine(
     private suspend fun checkBudget(
         task: AgentTask,
         conversation: List<ChatMessageDto>,
+        settings: ProviderSettings,
         progressListener: TaskProgressListener?
     ): Boolean {
+        val dailyTotals = usageRepository?.getTodayTotals(nowMs())
         val reason = when {
             task.usedRequests >= task.maxRequests ->
                 "Request budget reached (${task.usedRequests}/${task.maxRequests} requests). Raise budget to continue."
@@ -1175,6 +1309,10 @@ class AgentEngine(
                 "Duration budget reached (${task.elapsedDurationMs / 1000}s/${task.maxDurationMs / 1000}s). Raise budget to continue."
             task.usedRetries >= task.maxRetries ->
                 "Retry budget reached (${task.usedRetries}/${task.maxRetries} retries). Raise budget to continue."
+            dailyTotals != null && dailyTotals.requests >= settings.dailyRequestCap ->
+                "Daily request cap reached (${dailyTotals.requests}/${settings.dailyRequestCap} requests today). Raise daily cap in Usage/Settings to continue."
+            dailyTotals != null && dailyTotals.totalTokens >= settings.dailyTokenCap ->
+                "Daily token cap reached (${dailyTotals.totalTokens}/${settings.dailyTokenCap} tokens today). Raise daily cap in Usage/Settings to continue."
             else -> null
         } ?: return true
 
@@ -1256,6 +1394,44 @@ class AgentEngine(
             isSuccess = false
         )
         progressListener?.onProgressChanged(updated, updated.currentPhase, safeMsg)
+    }
+
+    private fun syncPlanStatusIntoConversation(
+        conversation: MutableList<ChatMessageDto>,
+        steps: List<TaskStep>
+    ) {
+        if (steps.isEmpty()) return
+        val statusMsg = ChatMessageDto(
+            role = "user",
+            content = PromptSecurity.buildPlanStatusUpdate(steps)
+        )
+        val existingIdx = conversation.indexOfLast {
+            it.role == "user" && it.content?.contains(PromptSecurity.PLAN_STATUS_MARKER) == true
+        }
+        if (existingIdx >= 0) {
+            conversation[existingIdx] = statusMsg
+        } else {
+            conversation.add(statusMsg)
+        }
+    }
+
+    private fun canonicalToolSignature(toolName: String, rawArgsJson: String): String {
+        val parsed = runCatching { json.parseToJsonElement(rawArgsJson) }.getOrNull()
+        val normalized = parsed?.let { canonicalizeElement(it) } ?: rawArgsJson.trim()
+        return "$toolName:$normalized"
+    }
+
+    private fun canonicalizeElement(element: JsonElement): String {
+        return when (element) {
+            is JsonObject -> element.entries.sortedBy { it.key }
+                .joinToString(prefix = "{", postfix = "}", separator = ",") { (k, v) ->
+                    "\"$k\":${canonicalizeElement(v)}"
+                }
+            is kotlinx.serialization.json.JsonArray -> element.joinToString(prefix = "[", postfix = "]", separator = ",") {
+                canonicalizeElement(it)
+            }
+            else -> element.toString()
+        }
     }
 
     private fun parseConversation(rawJson: String): List<ChatMessageDto> {

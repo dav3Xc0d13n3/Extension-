@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -39,6 +40,8 @@ class CompanionWebSocketServer(
     private val maxMessageBytes: Int = CompanionProtocol.MAX_MESSAGE_BYTES,
     private val rateLimitMaxMessages: Int = 40,
     private val rateLimitWindowMs: Long = 10_000L,
+    private val heartbeatIntervalMs: Long = 20_000L,
+    private val maxMissedPongs: Int = 3,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val listener: Listener
 ) {
@@ -168,12 +171,31 @@ class CompanionWebSocketServer(
         listener.onClientConnected(connection)
 
         var disconnectReason = "Closed"
+        val heartbeatJob = if (heartbeatIntervalMs > 0L) {
+            scope.launch {
+                while (isActive && running.get() && !connection.isClosed) {
+                    delay(heartbeatIntervalMs)
+                    if (!running.get() || connection.isClosed) break
+                    val missed = connection.incrementAndGetMissedPongs()
+                    if (missed > maxMissedPongs) {
+                        disconnectReason = "Heartbeat missed $maxMissedPongs pongs"
+                        logger.i(TAG, "Closing companion socket ${connection.connectionId} after $maxMissedPongs missed pongs")
+                        connection.close(1001, "Heartbeat timeout")
+                        break
+                    }
+                    connection.sendControlFrame(OPCODE_PING, ByteArray(0))
+                }
+            }
+        } else {
+            null
+        }
         try {
             val fragmentedBuffer = ByteArrayOutputStream()
             var fragmentedOpcode = -1
 
             while (running.get() && !connection.isClosed) {
                 val frame = readFrame(input, maxMessageBytes) ?: break
+                connection.recordInboundActivity()
                 when (frame.opcode) {
                     OPCODE_CLOSE -> {
                         connection.close(1000, "Client closed")
@@ -230,6 +252,7 @@ class CompanionWebSocketServer(
         } catch (e: IOException) {
             disconnectReason = e.message ?: "I/O closed"
         } finally {
+            heartbeatJob?.cancel()
             connections.remove(connection.connectionId)
             connection.closeQuietly()
             listener.onClientDisconnected(connection, disconnectReason)
@@ -403,6 +426,13 @@ class CompanionWebSocketServer(
     }
 }
 
+data class PendingResumeChallenge(
+    val deviceId: String,
+    val clientNonce: String,
+    val serverNonce: String,
+    val createdAtMs: Long
+)
+
 class CompanionConnection(
     val connectionId: String,
     val origin: String,
@@ -414,8 +444,20 @@ class CompanionConnection(
     @Volatile
     var authenticatedDeviceId: String? = null
 
+    @Volatile
+    var authenticatedAtMs: Long? = null
+
+    @Volatile
+    var sessionAesKey: ByteArray? = null
+
+    @Volatile
+    var pendingResumeChallenge: PendingResumeChallenge? = null
+
     private val closed = AtomicBoolean(false)
     private val outboundCounter = AtomicLong(0L)
+    private val missedPongCount = AtomicLong(0L)
+    private var lastInboundCounter: Long = 0L
+    private val inboundCounterLock = Any()
     private val writeLock = Any()
     private val rateLock = Any()
     private val messageTimestamps = ArrayDeque<Long>()
@@ -424,9 +466,37 @@ class CompanionConnection(
         get() = closed.get() || socket.isClosed
 
     val isPaired: Boolean
-        get() = authenticatedDeviceId != null
+        get() = authenticatedDeviceId != null && sessionAesKey != null
 
     fun nextOutboundCounter(): Long = outboundCounter.incrementAndGet()
+
+    fun resetCounters() {
+        outboundCounter.set(0L)
+        synchronized(inboundCounterLock) {
+            lastInboundCounter = 0L
+        }
+    }
+
+    fun <T> withInboundCounterCheck(
+        counter: Long,
+        onReplay: (lastCounter: Long) -> T,
+        onAccept: () -> T
+    ): T {
+        synchronized(inboundCounterLock) {
+            if (counter <= lastInboundCounter) {
+                return onReplay(lastInboundCounter)
+            }
+            val res = onAccept()
+            lastInboundCounter = counter
+            return res
+        }
+    }
+
+    fun recordInboundActivity() {
+        missedPongCount.set(0L)
+    }
+
+    fun incrementAndGetMissedPongs(): Int = missedPongCount.incrementAndGet().toInt()
 
     fun allowInboundMessage(nowMs: Long, maxMessages: Int, windowMs: Long): Boolean {
         synchronized(rateLock) {

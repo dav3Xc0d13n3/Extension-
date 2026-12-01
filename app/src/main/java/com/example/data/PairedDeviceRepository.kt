@@ -24,8 +24,8 @@ class PairedDeviceRepository(
         dao.updateScopes(deviceId, encoded)
     }
 
-    suspend fun updateActivity(deviceId: String, lastSeenAt: Long, lastInboundCounter: Long) {
-        dao.updateActivity(deviceId, lastSeenAt, lastInboundCounter)
+    suspend fun updateActivity(deviceId: String, lastSeenAt: Long) {
+        dao.updateActivity(deviceId, lastSeenAt)
     }
 
     suspend fun revokeDevice(deviceId: String) {

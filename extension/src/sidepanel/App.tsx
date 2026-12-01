@@ -18,8 +18,10 @@ const INITIAL_SNAPSHOT: SidePanelStateSnapshot = {
   deviceName: "Chrome Companion",
   grantedScopes: [],
   expiresAt: null,
+  connectedSinceMs: null,
   reconnectAttempt: 0,
-  maxReconnectAttempts: 5,
+  nextRetryDelayMs: null,
+  maxReconnectAttempts: 0,
   lastError: null,
   hasAllUrlsPermission: false,
   activeTask: null,
@@ -72,6 +74,21 @@ export const App: React.FC = () => {
       }
     });
 
+    let lastWake = 0;
+    const triggerWake = () => {
+      const now = Date.now();
+      if (now - lastWake < 1200) return;
+      lastWake = now;
+      void sendPanelCommand({ kind: "PANEL_WAKE" }).then((s) => s && setSnap(s));
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") triggerWake();
+    };
+    window.addEventListener("focus", triggerWake);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    let removeListener: (() => void) | undefined;
     if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       const listener = (message: { kind?: string; snapshot?: SidePanelStateSnapshot }) => {
         if (message?.kind === "STATE_UPDATE" && message.snapshot) {
@@ -79,9 +96,14 @@ export const App: React.FC = () => {
         }
       };
       chrome.runtime.onMessage.addListener(listener);
-      return () => chrome.runtime.onMessage.removeListener(listener);
+      removeListener = () => chrome.runtime.onMessage.removeListener(listener);
     }
-    return undefined;
+
+    return () => {
+      window.removeEventListener("focus", triggerWake);
+      document.removeEventListener("visibilitychange", onVisibility);
+      removeListener?.();
+    };
   }, []);
 
   const isPaired = Boolean(snap.deviceId);
@@ -139,6 +161,37 @@ export const App: React.FC = () => {
     }
   };
 
+  const statusLabel = useMemo(() => {
+    switch (snap.connectionState) {
+      case "connected": {
+        if (snap.connectedSinceMs) {
+          const t = new Date(snap.connectedSinceMs).toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          return `Connected since ${t}`;
+        }
+        return "Connected";
+      }
+      case "reconnecting": {
+        const secs = Math.max(0, Math.round((snap.nextRetryDelayMs ?? 0) / 1000));
+        return `Reconnecting (#${snap.reconnectAttempt}, ${secs}s)`;
+      }
+      case "paused":
+        return "Browser paused";
+      case "needs_repair":
+        return "Needs re-pairing";
+      case "connecting":
+        return "Connecting...";
+      case "pairing":
+        return "Pairing...";
+      case "error":
+        return "Error";
+      default:
+        return "Disconnected";
+    }
+  }, [snap.connectionState, snap.connectedSinceMs, snap.reconnectAttempt, snap.nextRetryDelayMs]);
+
   return (
     <div className="app-shell">
       {/* Header + Connection Bar */}
@@ -151,7 +204,7 @@ export const App: React.FC = () => {
         </div>
         <span className={`status-pill status-${snap.connectionState}`}>
           <span className="status-dot" />
-          {snap.connectionState.toUpperCase()}
+          {statusLabel}
         </span>
       </header>
 
@@ -180,12 +233,18 @@ export const App: React.FC = () => {
             )}
             <button
               className="btn"
-              title="Forget stored session key and return to pairing screen"
+              title="Forget stored pairing credentials and return to pairing screen"
               onClick={() => void sendPanelCommand({ kind: "PANEL_UNPAIR" }).then((s) => s && setSnap(s))}
             >
-              Unpair
+              Forget this device
             </button>
           </div>
+        </div>
+      )}
+
+      {isPaired && !isConnected && (
+        <div className="banner-info">
+          Android may pause background browsers after ~10-60s. Bring this browser forward or use Android split-screen during live tasks.
         </div>
       )}
 

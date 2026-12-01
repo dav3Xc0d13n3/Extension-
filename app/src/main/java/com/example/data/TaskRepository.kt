@@ -37,7 +37,8 @@ class TaskRepository(
         maxTokens: Int,
         maxDurationMs: Long,
         maxRetries: Int = 6,
-        maxReplans: Int = 2
+        maxReplans: Int = 2,
+        maxIterations: Int = 25
     ): Long {
         val now = System.currentTimeMillis()
         val task = AgentTask(
@@ -49,6 +50,7 @@ class TaskRepository(
             maxDurationMs = maxDurationMs,
             maxRetries = maxRetries,
             maxReplans = maxReplans,
+            maxIterations = maxIterations,
             createdAt = now,
             updatedAt = now
         )
@@ -56,6 +58,9 @@ class TaskRepository(
         logEvent(id, "STATUS", "Task created", "Goal: ${task.goal}")
         return id
     }
+
+    suspend fun pauseAllActive(reason: String): Int =
+        taskDao.pauseAllActive(reason = reason, updatedAt = System.currentTimeMillis())
 
     suspend fun updateTask(task: AgentTask) {
         taskDao.updateTask(task.copy(updatedAt = System.currentTimeMillis()))

@@ -64,6 +64,13 @@ class AndroidServiceController(
         }
         ContextCompat.startForegroundService(context, intent)
     }
+
+    override fun requestEnsureCompanionAlive() {
+        val intent = Intent(context, AgentForegroundService::class.java).apply {
+            action = AgentForegroundService.ACTION_ENSURE_COMPANION_ALIVE
+        }
+        ContextCompat.startForegroundService(context, intent)
+    }
 }
 
 class AgentForegroundService : Service() {
@@ -146,6 +153,7 @@ class AgentForegroundService : Service() {
                 serviceScope.launch {
                     coordinator.stopAllTasks()
                     sessionManager.stopAllSessions()
+                    app.container.companionGateway.stopServer()
                     stopForegroundCompat()
                     stopSelf()
                 }
@@ -156,6 +164,20 @@ class AgentForegroundService : Service() {
                     stopIfIdle(repository, sessionRepository)
                 }
                 return START_NOT_STICKY
+            }
+            ACTION_ENSURE_COMPANION_ALIVE -> {
+                val gateway = app.container.companionGateway
+                val status = gateway.serverStatus.value
+                promoteCompanionForeground(status.statusLabel, status.port)
+                serviceScope.launch {
+                    val activeDevices = app.container.pairedDeviceRepository.getActiveDevices()
+                    val shouldRun = app.container.settingsStore.settings.value.companionEnabled || activeDevices.isNotEmpty()
+                    if (shouldRun && status.state == com.example.companion.CompanionServerState.OFF) {
+                        gateway.startServer()
+                    }
+                    stopIfIdle(repository, sessionRepository)
+                }
+                return START_STICKY
             }
             ACTION_START_SESSION -> {
                 promoteToForeground(
@@ -240,8 +262,7 @@ class AgentForegroundService : Service() {
             .filter { it.status == SessionStatus.MONITORING }
 
         if (activeTasks.isEmpty() && activeSessions.isEmpty()) {
-            stopForegroundCompat()
-            stopSelf()
+            stopIfIdle(repository, sessionRepository)
             return
         }
         activeTasks.forEach { task ->
@@ -310,8 +331,32 @@ class AgentForegroundService : Service() {
         val activeTasks = repository.getActiveTasks()
         val activeSessions = sessionRepository.getActiveSessions()
         if (activeTasks.isEmpty() && activeSessions.isEmpty()) {
+            val app = application as NemoApplication
+            val companionEnabled = app.container.settingsStore.settings.value.companionEnabled
+            val pairedActive = app.container.pairedDeviceRepository.getActiveDevices().isNotEmpty()
+            val status = app.container.companionGateway.serverStatus.value
+            if (companionEnabled || pairedActive || status.state == com.example.companion.CompanionServerState.LISTENING) {
+                promoteCompanionForeground(status.statusLabel, status.port)
+                return
+            }
             stopForegroundCompat()
             stopSelf()
+        }
+    }
+
+    private fun promoteCompanionForeground(statusLabel: String, port: Int) {
+        val notification = notificationHelper.buildCompanionAliveNotification(statusLabel, port)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                AgentNotificationHelper.FOREGROUND_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            startForeground(
+                AgentNotificationHelper.FOREGROUND_NOTIFICATION_ID,
+                notification
+            )
         }
     }
 
@@ -370,6 +415,7 @@ class AgentForegroundService : Service() {
         const val ACTION_START_SESSION = "com.example.action.START_SESSION"
         const val ACTION_EMERGENCY_STOP_ALL = "com.example.action.EMERGENCY_STOP_ALL"
         const val ACTION_RESTORE_ALL = "com.example.action.RESTORE_ALL"
+        const val ACTION_ENSURE_COMPANION_ALIVE = "com.example.action.ENSURE_COMPANION_ALIVE"
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_SESSION_ID = "extra_session_id"
     }

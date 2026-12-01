@@ -71,7 +71,8 @@ class Stage3EfficiencyAndRateLimitTest {
             baseUrl = ProviderSettings.DEFAULT_BASE_URL,
             selectedModel = "meta/llama-3.1-70b-instruct",
             availableModels = listOf("meta/llama-3.1-70b-instruct"),
-            autoResumeRateLimited = true
+            autoResumeRateLimited = true,
+            askBeforeRunningPlans = false
         )
     ) : SettingsStore {
         private val _settings = MutableStateFlow(initial)
@@ -257,7 +258,7 @@ class Stage3EfficiencyAndRateLimitTest {
         )
 
         val taskId = taskRepo.createTask("Rate limit task", "meta/llama-3.1-70b-instruct", 10, 10_000, 60_000L)
-        engine.runTask(taskId, ProviderSettings(apiKey = "k", selectedModel = "m", autoResumeRateLimited = true))
+        engine.runTask(taskId, ProviderSettings(apiKey = "k", selectedModel = "m", autoResumeRateLimited = true, askBeforeRunningPlans = false))
 
         // Task suspended in PAUSED with rateLimitResumeAtMs and WorkManager scheduled once
         val pausedTask = taskRepo.getTask(taskId)!!
@@ -269,7 +270,7 @@ class Stage3EfficiencyAndRateLimitTest {
 
         // Attempting to run another task while cooldown active executes ZERO LLM calls
         val taskId2 = taskRepo.createTask("Second task during cooldown", "meta/llama-3.1-70b-instruct", 10, 10_000, 60_000L)
-        engine.runTask(taskId2, ProviderSettings(apiKey = "k", selectedModel = "m", autoResumeRateLimited = false))
+        engine.runTask(taskId2, ProviderSettings(apiKey = "k", selectedModel = "m", autoResumeRateLimited = false, askBeforeRunningPlans = false))
         assertEquals("Should make ZERO LLM calls during active global cooldown", 1, llm.callCount)
         assertEquals(1, scheduledResumes.size) // autoResumeRateLimited=false must NOT schedule auto-resume!
     }
@@ -526,7 +527,12 @@ class Stage3EfficiencyAndRateLimitTest {
         sqlite.close()
 
         val migrated = Room.databaseBuilder(context, NemoDatabase::class.java, dbName)
-            .addMigrations(NemoDatabase.MIGRATION_1_2, NemoDatabase.MIGRATION_2_3, NemoDatabase.MIGRATION_3_4)
+            .addMigrations(
+                NemoDatabase.MIGRATION_1_2,
+                NemoDatabase.MIGRATION_2_3,
+                NemoDatabase.MIGRATION_3_4,
+                NemoDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 

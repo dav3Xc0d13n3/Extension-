@@ -17,110 +17,143 @@ import kotlinx.serialization.json.put
  */
 class HybridBrowserController(
     private val webViewFallback: BrowserController,
-    private val companionGateway: CompanionGateway
+    private val companionGateway: CompanionGateway,
+    private val allowWebViewFallbackProvider: () -> Boolean = { false }
 ) : BrowserController {
 
     override val liveState: StateFlow<BrowserLiveState>
         get() = webViewFallback.liveState
 
-    private fun useCompanion(): Boolean = companionGateway.hasConnectedDevice()
-
-    override suspend fun openUrl(url: String): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.openUrl(url)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "navigate_browser",
-            requiredScope = CompanionScope.NAVIGATE,
-            args = buildJsonObject { put("url", url) }
-        ) ?: return webViewFallback.openUrl(url)
-        return res.toBrowserActionResult()
-    }
-
-    override suspend fun inspectPage(maxTextChars: Int): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.inspectPage(maxTextChars)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "inspect_webpage",
-            requiredScope = CompanionScope.READ_PAGE_CONTEXT,
-            args = buildJsonObject { put("maxTextChars", maxTextChars) }
-        ) ?: return webViewFallback.inspectPage(maxTextChars)
-        return res.toBrowserActionResult()
-    }
-
-    override suspend fun findElement(query: String?, selector: String?): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.findElement(query, selector)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "find_web_element",
-            requiredScope = CompanionScope.READ_PAGE_CONTEXT,
-            args = buildJsonObject {
-                if (query != null) put("query", query)
-                if (selector != null) put("selector", selector)
+    private suspend fun routeOrFallback(
+        remoteCall: suspend () -> ToolResultPayload?,
+        localCall: suspend () -> BrowserActionResult
+    ): BrowserActionResult {
+        if (companionGateway.hasConnectedDevice()) {
+            val res = remoteCall()
+            if (res != null) return res.toBrowserActionResult()
+            return if (allowWebViewFallbackProvider()) {
+                localCall()
+            } else {
+                BrowserActionResult(
+                    success = false,
+                    failureReason = "COMPANION_DISCONNECTED",
+                    observed = "Companion browser disconnected mid-operation. Waiting to reconnect or enable WebView fallback in Settings."
+                )
             }
-        ) ?: return webViewFallback.findElement(query, selector)
-        return res.toBrowserActionResult()
+        }
+        if (companionGateway.hasPairedActiveDevices() && !allowWebViewFallbackProvider()) {
+            return BrowserActionResult(
+                success = false,
+                failureReason = "COMPANION_DISCONNECTED",
+                observed = "Companion browser is disconnected. Open Chrome/Kiwi to reconnect or enable WebView fallback in Settings."
+            )
+        }
+        return localCall()
     }
+
+    override suspend fun openUrl(url: String): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "navigate_browser",
+                requiredScope = CompanionScope.NAVIGATE,
+                args = buildJsonObject { put("url", url) }
+            )
+        },
+        localCall = { webViewFallback.openUrl(url) }
+    )
+
+    override suspend fun inspectPage(maxTextChars: Int): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "inspect_webpage",
+                requiredScope = CompanionScope.READ_PAGE_CONTEXT,
+                args = buildJsonObject { put("maxTextChars", maxTextChars) }
+            )
+        },
+        localCall = { webViewFallback.inspectPage(maxTextChars) }
+    )
+
+    override suspend fun findElement(query: String?, selector: String?): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "find_web_element",
+                requiredScope = CompanionScope.READ_PAGE_CONTEXT,
+                args = buildJsonObject {
+                    if (query != null) put("query", query)
+                    if (selector != null) put("selector", selector)
+                }
+            )
+        },
+        localCall = { webViewFallback.findElement(query, selector) }
+    )
 
     override suspend fun fillInput(
         value: String,
         selector: String?,
         query: String?,
         submit: Boolean
-    ): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.fillInput(value, selector, query, submit)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "fill_web_input",
-            requiredScope = CompanionScope.INTERACT,
-            args = buildJsonObject {
-                put("value", value)
-                if (selector != null) put("selector", selector)
-                if (query != null) put("query", query)
-                put("submit", false) // Never auto-submit in companion extension
-            }
-        ) ?: return webViewFallback.fillInput(value, selector, query, submit)
-        return res.toBrowserActionResult()
-    }
+    ): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "fill_web_input",
+                requiredScope = CompanionScope.INTERACT,
+                args = buildJsonObject {
+                    put("value", value)
+                    if (selector != null) put("selector", selector)
+                    if (query != null) put("query", query)
+                    put("submit", false) // Never auto-submit in companion extension
+                }
+            )
+        },
+        localCall = { webViewFallback.fillInput(value, selector, query, submit) }
+    )
 
     override suspend fun selectOption(
         optionValueOrText: String,
         selector: String?,
         query: String?
-    ): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.selectOption(optionValueOrText, selector, query)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "select_web_option",
-            requiredScope = CompanionScope.INTERACT,
-            args = buildJsonObject {
-                put("option", optionValueOrText)
-                if (selector != null) put("selector", selector)
-                if (query != null) put("query", query)
-            }
-        ) ?: return webViewFallback.selectOption(optionValueOrText, selector, query)
-        return res.toBrowserActionResult()
-    }
+    ): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "select_web_option",
+                requiredScope = CompanionScope.INTERACT,
+                args = buildJsonObject {
+                    put("option", optionValueOrText)
+                    if (selector != null) put("selector", selector)
+                    if (query != null) put("query", query)
+                }
+            )
+        },
+        localCall = { webViewFallback.selectOption(optionValueOrText, selector, query) }
+    )
 
-    override suspend fun click(selector: String?, query: String?): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.click(selector, query)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "click_web_element",
-            requiredScope = CompanionScope.INTERACT,
-            args = buildJsonObject {
-                if (selector != null) put("selector", selector)
-                if (query != null) put("query", query)
-            }
-        ) ?: return webViewFallback.click(selector, query)
-        return res.toBrowserActionResult()
-    }
+    override suspend fun click(selector: String?, query: String?): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "click_web_element",
+                requiredScope = CompanionScope.INTERACT,
+                args = buildJsonObject {
+                    if (selector != null) put("selector", selector)
+                    if (query != null) put("query", query)
+                }
+            )
+        },
+        localCall = { webViewFallback.click(selector, query) }
+    )
 
-    override suspend fun scroll(direction: String, pixels: Int): BrowserActionResult {
-        if (!useCompanion()) return webViewFallback.scroll(direction, pixels)
-        val res = companionGateway.executeRemoteTool(
-            toolName = "scroll_web_page",
-            requiredScope = CompanionScope.INTERACT,
-            args = buildJsonObject {
-                put("direction", direction)
-                put("pixels", pixels)
-            }
-        ) ?: return webViewFallback.scroll(direction, pixels)
-        return res.toBrowserActionResult()
-    }
+    override suspend fun scroll(direction: String, pixels: Int): BrowserActionResult = routeOrFallback(
+        remoteCall = {
+            companionGateway.executeRemoteTool(
+                toolName = "scroll_web_page",
+                requiredScope = CompanionScope.INTERACT,
+                args = buildJsonObject {
+                    put("direction", direction)
+                    put("pixels", pixels)
+                }
+            )
+        },
+        localCall = { webViewFallback.scroll(direction, pixels) }
+    )
 
     override suspend fun evaluateInPage(script: String): BrowserActionResult {
         return webViewFallback.evaluateInPage(script)

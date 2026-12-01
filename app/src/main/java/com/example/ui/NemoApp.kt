@@ -66,6 +66,7 @@ import com.example.ui.screens.BatterySettingsScreen
 import com.example.ui.screens.CompanionScreen
 import com.example.ui.screens.HistoryScreen
 import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.SessionsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TasksScreen
@@ -78,6 +79,7 @@ import com.example.ui.theme.TextMuted
 import kotlinx.serialization.Serializable
 
 @Serializable object HomeRoute
+@Serializable object OnboardingRoute
 @Serializable object AgentRoute
 @Serializable object TasksRoute
 @Serializable object SessionsRoute
@@ -150,6 +152,9 @@ fun NemoApp(
     val activePairingChallenge by viewModel.activePairingChallenge.collectAsStateWithLifecycle()
     val pairedDevices by viewModel.pairedDevices.collectAsStateWithLifecycle()
     val latestCompanionPageContext by viewModel.latestCompanionPageContext.collectAsStateWithLifecycle()
+    val pendingCrashRecoveryNotice by viewModel.pendingCrashRecoveryNotice.collectAsStateWithLifecycle()
+    var lastCrashReport by remember { mutableStateOf(viewModel.readLastCrashReport(context)) }
+    var checkedInitialOnboarding by remember { mutableStateOf(false) }
 
     var dismissedSheetTaskId by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(pendingConfirmationTask?.id) {
@@ -187,6 +192,16 @@ fun NemoApp(
 
     LaunchedEffect(Unit) {
         viewModel.refreshAccessibilityStatus()
+        viewModel.checkCrashRecoveryFlag(context)
+        lastCrashReport = viewModel.readLastCrashReport(context)
+        if (!checkedInitialOnboarding) {
+            checkedInitialOnboarding = true
+            if (!settings.onboardingCompleted && initialTaskId == null && !initialOpenSessions) {
+                navController.navigate(OnboardingRoute) {
+                    launchSingleTop = true
+                }
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -217,6 +232,7 @@ fun NemoApp(
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
+    val isOnboardingActive = currentDestination?.hasRoute(OnboardingRoute::class) == true
 
     val navigateTab: (Any) -> Unit = { route ->
         navController.navigate(route) {
@@ -229,7 +245,7 @@ fun NemoApp(
     }
 
     val confirmationTask = pendingConfirmationTask
-    if (confirmationTask != null && dismissedSheetTaskId != confirmationTask.id) {
+    if (confirmationTask != null && !confirmationTask.planApprovalPending && dismissedSheetTaskId != confirmationTask.id) {
         ConfirmationModalBottomSheet(
             task = confirmationTask,
             onApprove = { viewModel.submitConfirmation(confirmationTask.id, true) },
@@ -245,7 +261,7 @@ fun NemoApp(
             containerColor = DeepObsidian,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !isOnboardingActive) {
                     NavigationBar(containerColor = CharcoalBase) {
                         COMPACT_NAV_TABS.forEach { tab ->
                             val selected = currentDestination?.hasRoute(tab.route::class) == true
@@ -288,7 +304,7 @@ fun NemoApp(
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
-                if (useRail) {
+                if (useRail && !isOnboardingActive) {
                     NavigationRail(containerColor = CharcoalBase) {
                         RAIL_NAV_TABS.forEach { tab ->
                             val selected = currentDestination?.hasRoute(tab.route::class) == true
@@ -318,6 +334,34 @@ fun NemoApp(
                     startDestination = HomeRoute,
                     modifier = Modifier.weight(1f)
                 ) {
+                    composable<OnboardingRoute> {
+                        OnboardingScreen(
+                            settings = settings,
+                            connectionTestState = connectionTestState,
+                            isAccessibilityEnabled = isAccessibilityEnabled,
+                            onUpdateApiKey = { viewModel.updateApiKey(it) },
+                            onTestConnection = { viewModel.testConnection() },
+                            onSelectModel = { viewModel.selectModel(it) },
+                            onRefreshAccessibilityStatus = { viewModel.refreshAccessibilityStatus() },
+                            onOpenAccessibilitySettings = { viewModel.openAccessibilitySettings() },
+                            onUpdateAccessibilityAllowlist = { viewModel.updateAccessibilityAllowlist(it) },
+                            onUpdateAgentSafetySettings = { maxIter, linkPref, askPlans, fallback ->
+                                viewModel.updateAgentSafetySettings(maxIter, linkPref, askPlans, fallback)
+                            },
+                            onUpdateVoicePreferences = { enabled, prog, finalOnly, rate, bg ->
+                                viewModel.updateVoicePreferences(enabled, prog, finalOnly, rate, bg)
+                            },
+                            onUpdateOnboardingState = { completed, step ->
+                                viewModel.updateOnboardingState(completed, step)
+                            },
+                            onCompleteOrSkip = {
+                                navController.navigate(HomeRoute) {
+                                    popUpTo(HomeRoute) { inclusive = true }
+                                    launchSingleTop = true
+                                }
+                            }
+                        )
+                    }
                     composable<HomeRoute> {
                         HomeScreen(
                             settings = settings,
@@ -352,7 +396,15 @@ fun NemoApp(
                             onOpenHistory = { navController.navigate(HistoryRoute) },
                             onOpenUsage = { navController.navigate(UsageRoute) },
                             onOpenDiagnostics = { navController.navigate(AboutDiagnosticsRoute) },
-                            onEmergencyStopAll = { viewModel.emergencyStopAll() }
+                            onEmergencyStopAll = { viewModel.emergencyStopAll() },
+                            pendingCrashRecoveryNotice = pendingCrashRecoveryNotice,
+                            onViewCrashReport = {
+                                viewModel.dismissCrashRecoveryNotice()
+                                lastCrashReport = viewModel.readLastCrashReport(context)
+                                navController.navigate(AboutDiagnosticsRoute)
+                            },
+                            onDismissCrashRecoveryNotice = { viewModel.dismissCrashRecoveryNotice() },
+                            onPauseAllTasks = { viewModel.pauseAllTasks() }
                         )
                     }
                     composable<AgentRoute> {
@@ -386,7 +438,10 @@ fun NemoApp(
                             onStopSpeaking = { viewModel.stopSpeaking() },
                             onClearVoiceError = { viewModel.clearVoiceError() },
                             onClearCooldown = { viewModel.clearRateLimitCooldown() },
-                            onOpenSettings = { navigateTab(SettingsRoute) }
+                            onOpenSettings = { navigateTab(SettingsRoute) },
+                            onApprovePlan = { id, edited -> viewModel.approvePlan(id, edited) },
+                            onCancelPlan = { id -> viewModel.cancelPlan(id) },
+                            onExportTrace = { task, steps, events -> viewModel.exportTaskTrace(task, steps, events) }
                         )
                     }
                     composable<TasksRoute> {
@@ -474,6 +529,24 @@ fun NemoApp(
                             onUpdateVoiceSettings = { enabled, mode ->
                                 viewModel.updateVoiceSettings(enabled, mode)
                             },
+                            onUpdateVoicePreferences = { enabled, prog, finalOnly, rate, bg ->
+                                viewModel.updateVoicePreferences(enabled, prog, finalOnly, rate, bg)
+                            },
+                            isTtsSpeaking = isTtsSpeaking,
+                            onStopSpeaking = { viewModel.stopSpeaking() },
+                            onUpdateAgentSafetySettings = { maxIter, linkPref, askPlans, fallback ->
+                                viewModel.updateAgentSafetySettings(maxIter, linkPref, askPlans, fallback)
+                            },
+                            onUpdateAccessibilityAllowlist = { viewModel.updateAccessibilityAllowlist(it) },
+                            onUpdateDailyUsageCaps = { reqCap, tokCap ->
+                                viewModel.updateDailyUsageCaps(reqCap, tokCap)
+                            },
+                            onExportSettingsJson = { viewModel.exportSettingsJsonWithoutSecrets() },
+                            onImportSettingsJson = { viewModel.importSettingsJson(it) },
+                            onRerunOnboarding = {
+                                viewModel.updateOnboardingState(false, 0)
+                                navController.navigate(OnboardingRoute)
+                            },
                             onUpdateNotificationSettings = { enabled, att, comp, mon ->
                                 viewModel.updateNotificationSettings(enabled, att, comp, mon)
                             },
@@ -537,6 +610,8 @@ fun NemoApp(
                                 viewModel.selectTask(id)
                                 navigateTab(AgentRoute)
                             },
+                            onPauseAllTasks = { viewModel.pauseAllTasks() },
+                            hasActiveTasks = openTasks.any { it.status.isActive },
                             onBack = if (!useRail) ({ navController.popBackStack() }) else null
                         )
                     }
@@ -552,6 +627,11 @@ fun NemoApp(
                             onClearBufferedLogs = { viewModel.clearBufferedLogs() },
                             onClearCooldown = { viewModel.clearRateLimitCooldown() },
                             onOpenSettings = { navigateTab(SettingsRoute) },
+                            lastCrashReport = lastCrashReport,
+                            onClearCrashReport = {
+                                viewModel.clearLastCrashReport(context)
+                                lastCrashReport = null
+                            },
                             onBack = if (!useRail) ({ navController.popBackStack() }) else null
                         )
                     }

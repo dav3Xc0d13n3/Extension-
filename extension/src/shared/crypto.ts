@@ -1,6 +1,7 @@
 const CURVE_NAME = "P-256";
 const HKDF_INFO_AES = new TextEncoder().encode("nemo-ai-companion-aes-gcm-v1");
 const HKDF_INFO_PROOF = new TextEncoder().encode("nemo-ai-companion-proof-v1");
+const HKDF_INFO_SESSION = new TextEncoder().encode("nemo-session-v1");
 const GCM_IV_BYTES = 12;
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -126,6 +127,37 @@ export async function computeKeyProof(
     ["sign"]
   );
   const data = new TextEncoder().encode(`pair-confirm|${clientPublicKeySpki}|${serverPublicKeySpki}`);
+  const sig = await crypto.subtle.sign("HMAC", hmacKey, toArrayBuffer(data));
+  return bytesToBase64(new Uint8Array(sig));
+}
+
+export async function derivePerConnectionSessionKey(
+  pairingSecretBytes: Uint8Array,
+  clientNonceB64: string,
+  serverNonceB64: string
+): Promise<Uint8Array> {
+  const saltInput = new TextEncoder().encode(`resume|${clientNonceB64}|${serverNonceB64}`);
+  const salt = new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(saltInput)));
+  return hkdfSha256(pairingSecretBytes, salt, HKDF_INFO_SESSION, 32);
+}
+
+export async function computeResumeProof(
+  pairingSecretBytes: Uint8Array,
+  roleLabel: "server" | "client",
+  deviceId: string,
+  clientNonceB64: string,
+  serverNonceB64: string
+): Promise<string> {
+  const hmacKey = await crypto.subtle.importKey(
+    "raw",
+    toArrayBuffer(pairingSecretBytes),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const data = new TextEncoder().encode(
+    `resume-proof|${roleLabel}|${deviceId}|${clientNonceB64}|${serverNonceB64}`
+  );
   const sig = await crypto.subtle.sign("HMAC", hmacKey, toArrayBuffer(data));
   return bytesToBase64(new Uint8Array(sig));
 }

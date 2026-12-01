@@ -5,26 +5,29 @@ export interface CompanionConfigMetadata {
   port: number;
   deviceId: string;
   deviceName: string;
+  pairingSecretB64: string;
   grantedScopes: CompanionScope[];
   expiresAt: number;
   desiredConnected: boolean;
 }
 
-export interface CompanionSessionSecrets {
-  deviceId: string;
-  aesKeyB64: string;
-  outboundCounter: number;
-  lastInboundCounter: number;
-}
+const META_STORAGE_KEY = "nemo_companion_meta_v2";
+const LEGACY_META_KEY = "nemo_companion_meta_v1";
+const LEGACY_SECRET_KEY = "nemo_companion_session_secrets_v1";
 
-const META_STORAGE_KEY = "nemo_companion_meta_v1";
-const SECRET_STORAGE_KEY = "nemo_companion_session_secrets_v1";
-
+/**
+ * Long-term pairing secret & pairing metadata are stored in `chrome.storage.local`
+ * so Android browser restarts / worker unloads never lose the pairing.
+ * Ephemeral per-connection AES keys and counters live strictly in memory per socket.
+ */
 export async function loadCompanionMeta(): Promise<CompanionConfigMetadata | null> {
   if (typeof chrome === "undefined" || !chrome.storage?.local) return null;
-  const res = await chrome.storage.local.get(META_STORAGE_KEY);
+  const res = await chrome.storage.local.get([META_STORAGE_KEY, LEGACY_META_KEY]);
   const val = res[META_STORAGE_KEY];
-  return val && typeof val === "object" ? (val as CompanionConfigMetadata) : null;
+  if (val && typeof val === "object" && typeof (val as CompanionConfigMetadata).pairingSecretB64 === "string") {
+    return val as CompanionConfigMetadata;
+  }
+  return null;
 }
 
 export async function saveCompanionMeta(meta: CompanionConfigMetadata): Promise<void> {
@@ -33,27 +36,10 @@ export async function saveCompanionMeta(meta: CompanionConfigMetadata): Promise<
 }
 
 export async function clearCompanionMeta(): Promise<void> {
-  if (typeof chrome === "undefined" || !chrome.storage?.local) return;
-  await chrome.storage.local.remove(META_STORAGE_KEY);
-}
-
-/**
- * Session encryption keys and replay counters are stored strictly in
- * `chrome.storage.session` (never `localStorage`, never page context).
- */
-export async function loadSessionSecrets(): Promise<CompanionSessionSecrets | null> {
-  if (typeof chrome === "undefined" || !chrome.storage?.session) return null;
-  const res = await chrome.storage.session.get(SECRET_STORAGE_KEY);
-  const val = res[SECRET_STORAGE_KEY];
-  return val && typeof val === "object" ? (val as CompanionSessionSecrets) : null;
-}
-
-export async function saveSessionSecrets(secrets: CompanionSessionSecrets): Promise<void> {
-  if (typeof chrome === "undefined" || !chrome.storage?.session) return;
-  await chrome.storage.session.set({ [SECRET_STORAGE_KEY]: secrets });
-}
-
-export async function clearSessionSecrets(): Promise<void> {
-  if (typeof chrome === "undefined" || !chrome.storage?.session) return;
-  await chrome.storage.session.remove(SECRET_STORAGE_KEY);
+  if (typeof chrome !== "undefined" && chrome.storage?.local) {
+    await chrome.storage.local.remove([META_STORAGE_KEY, LEGACY_META_KEY]);
+  }
+  if (typeof chrome !== "undefined" && chrome.storage?.session) {
+    await chrome.storage.session.remove(LEGACY_SECRET_KEY).catch(() => undefined);
+  }
 }

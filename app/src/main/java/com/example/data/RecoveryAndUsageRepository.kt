@@ -134,5 +134,25 @@ class UsageRepository(
         )
     }
 
+    suspend fun getTodayTotals(nowMs: Long = System.currentTimeMillis()): DailyUsageSummary {
+        val cal = java.util.Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(java.util.Calendar.HOUR_OF_DAY, 0)
+            set(java.util.Calendar.MINUTE, 0)
+            set(java.util.Calendar.SECOND, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val dayStart = cal.timeInMillis
+        val records = usageRecordDao.getSince(dayStart)
+        val dayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+        return DailyUsageSummary(
+            dayKey = dayKey,
+            requests = records.sumOf { it.requests },
+            promptTokens = records.sumOf { it.promptTokens },
+            completionTokens = records.sumOf { it.completionTokens },
+            totalTokens = records.sumOf { it.totalTokens }
+        )
+    }
+
     suspend fun clearAll() = usageRecordDao.deleteAll()
 }

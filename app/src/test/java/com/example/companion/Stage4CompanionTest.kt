@@ -35,6 +35,7 @@ import java.util.concurrent.BlockingQueue
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -639,12 +640,13 @@ class Stage4CompanionTest {
     }
 
     @Test
-    fun `hybrid browser controller routes to companion when connected and falls back when disconnected`() = runBlocking {
+    fun `hybrid browser controller routes to companion when connected, blocks silent fallback by default, and respects opt-in fallback`() = runBlocking {
         val fakeWebView = FakeBrowserController()
-        val hybrid = HybridBrowserController(fakeWebView, gateway)
+        val hybridNoFallback = HybridBrowserController(fakeWebView, gateway, allowWebViewFallbackProvider = { false })
+        val hybridWithFallback = HybridBrowserController(fakeWebView, gateway, allowWebViewFallbackProvider = { true })
 
-        // 1. Companion server OFF -> delegates directly to WebView fallback
-        val offlineRes = hybrid.openUrl("https://fallback.example")
+        // 1. No paired devices yet & server OFF -> WebView available directly
+        val offlineRes = hybridNoFallback.openUrl("https://fallback.example")
         assertTrue(offlineRes.success)
         assertEquals("webview-opened:https://fallback.example", offlineRes.observed)
         assertEquals(1, fakeWebView.openUrlCalls)
@@ -674,12 +676,24 @@ class Stage4CompanionTest {
             )
         }
 
-        val onlineRes = hybrid.openUrl("https://companion.example")
+        val onlineRes = hybridNoFallback.openUrl("https://companion.example")
         responderJob.join()
         assertTrue(onlineRes.success)
         assertEquals("companion-navigated-tab-42", onlineRes.observed)
         assertEquals(1, fakeWebView.openUrlCalls) // WebView was NOT called
+
+        // 3. Disconnect companion while device remains paired -> NO silent fallback when disabled!
         session.client.close()
+        kotlinx.coroutines.delay(150)
+        val blockedWhenDisconnected = hybridNoFallback.openUrl("https://blocked-when-disconnected.example")
+        assertFalse(blockedWhenDisconnected.success)
+        assertEquals("COMPANION_DISCONNECTED", blockedWhenDisconnected.failureReason)
+        assertEquals(1, fakeWebView.openUrlCalls)
+
+        // 4. Opt-in WebView fallback works when enabled
+        val optedInFallback = hybridWithFallback.openUrl("https://optin-fallback.example")
+        assertTrue(optedInFallback.success)
+        assertEquals(2, fakeWebView.openUrlCalls)
     }
 
     @Test
@@ -742,7 +756,12 @@ class Stage4CompanionTest {
         }
 
         val migrated = Room.databaseBuilder(context, NemoDatabase::class.java, dbName)
-            .addMigrations(NemoDatabase.MIGRATION_1_2, NemoDatabase.MIGRATION_2_3, NemoDatabase.MIGRATION_3_4)
+            .addMigrations(
+                NemoDatabase.MIGRATION_1_2,
+                NemoDatabase.MIGRATION_2_3,
+                NemoDatabase.MIGRATION_3_4,
+                NemoDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -758,7 +777,6 @@ class Stage4CompanionTest {
                         createdAt = 100L,
                         expiresAt = 200L,
                         lastSeenAt = 100L,
-                        lastInboundCounter = 0L,
                         isRevoked = false
                     )
                 )
@@ -770,5 +788,245 @@ class Stage4CompanionTest {
             migrated.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    private fun resumeClient(
+        port: Int,
+        deviceId: String,
+        pairingSecret: ByteArray,
+        origin: String = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    ): PairedClientSession {
+        val client = TestWsClient("ws://127.0.0.1:$port", origin, httpClient)
+        client.connect()
+        assertEquals(true, client.opened.poll(3, TimeUnit.SECONDS))
+
+        val clientNonce = CompanionCrypto.randomBase64(16)
+        client.send(
+            json.encodeToString(
+                WireFrame(
+                    type = CompanionProtocol.TYPE_RESUME_HELLO,
+                    requestId = "res-hello-1",
+                    deviceId = deviceId,
+                    payload = json.encodeToJsonElement(
+                        ResumeHelloPayload(deviceId = deviceId, clientNonce = clientNonce)
+                    ) as JsonObject
+                )
+            )
+        )
+        val challengeRaw = client.inboundText.poll(3, TimeUnit.SECONDS)
+        assertNotNull("Expected resume.challenge", challengeRaw)
+        val challengeFrame = json.decodeFromString<WireFrame>(challengeRaw!!)
+        assertEquals(CompanionProtocol.TYPE_RESUME_CHALLENGE, challengeFrame.type)
+        val challengePayload = json.decodeFromJsonElement<ResumeChallengePayload>(challengeFrame.payload!!)
+
+        val expectedServerProof = CompanionCrypto.computeResumeProof(
+            pairingSecret = pairingSecret,
+            roleLabel = "server",
+            deviceId = deviceId,
+            clientNonceB64 = clientNonce,
+            serverNonceB64 = challengePayload.serverNonce
+        )
+        assertTrue(CompanionCrypto.constantTimeEquals(expectedServerProof, challengePayload.serverProof))
+
+        val clientProof = CompanionCrypto.computeResumeProof(
+            pairingSecret = pairingSecret,
+            roleLabel = "client",
+            deviceId = deviceId,
+            clientNonceB64 = clientNonce,
+            serverNonceB64 = challengePayload.serverNonce
+        )
+        val ephemeralKey = CompanionCrypto.derivePerConnectionSessionKey(
+            pairingSecret = pairingSecret,
+            clientNonceB64 = clientNonce,
+            serverNonceB64 = challengePayload.serverNonce
+        )
+
+        client.send(
+            json.encodeToString(
+                WireFrame(
+                    type = CompanionProtocol.TYPE_RESUME_CONFIRM,
+                    requestId = "res-confirm-1",
+                    deviceId = deviceId,
+                    payload = json.encodeToJsonElement(ResumeConfirmPayload(clientProof)) as JsonObject
+                )
+            )
+        )
+        val resumedSession = PairedClientSession(
+            client = client,
+            deviceId = deviceId,
+            aesKey = ephemeralKey
+        )
+        val helloAck = readDecryptedOfType(resumedSession, CompanionProtocol.TYPE_HELLO)
+        assertEquals(CompanionProtocol.TYPE_HELLO, helloAck.type)
+        readDecryptedOfType(resumedSession, CompanionProtocol.TYPE_TASK_UPDATE)
+        return resumedSession
+    }
+
+    @Test
+    fun `B1 20 consecutive reconnect resume handshakes reset counters cleanly and reject stale keys and tampered proofs`() = runBlocking {
+        val port = startGatewayOnLoopback()
+        val initial = pairClient(port)
+        val pairingSecret = initial.aesKey
+
+        // Increment counter on initial socket so old connection reaches counter=2
+        sendEncrypted(
+            session = initial,
+            type = CompanionProtocol.TYPE_SESSION_STATUS,
+            payload = json.encodeToJsonElement(SessionStatusPayload(action = "status")) as JsonObject
+        )
+        readDecryptedOfType(initial, CompanionProtocol.TYPE_SESSION_STATUS)
+        initial.client.close()
+
+        // 1. 20 consecutive reconnects starting at counter=1 -> ZERO REPLAY_REJECTED!
+        repeat(20) { idx ->
+            val resumed = resumeClient(port, initial.deviceId, pairingSecret)
+            sendEncrypted(
+                session = resumed,
+                type = CompanionProtocol.TYPE_SESSION_STATUS,
+                payload = json.encodeToJsonElement(SessionStatusPayload(action = "status")) as JsonObject,
+                explicitCounter = 1L
+            )
+            val statusReply = readDecryptedOfType(resumed, CompanionProtocol.TYPE_SESSION_STATUS)
+            assertEquals("Reconnect #$idx should accept fresh counter 1", CompanionProtocol.TYPE_SESSION_STATUS, statusReply.type)
+
+            // Same-connection counter replay (counter=1 again) MUST be rejected
+            sendEncrypted(
+                session = resumed,
+                type = CompanionProtocol.TYPE_SESSION_STATUS,
+                payload = json.encodeToJsonElement(SessionStatusPayload(action = "status")) as JsonObject,
+                explicitCounter = 1L
+            )
+            val replayRaw = resumed.client.inboundText.poll(3, TimeUnit.SECONDS)!!
+            val replayErr = json.decodeFromString<WireFrame>(replayRaw)
+            assertEquals(CompanionProtocol.TYPE_ERROR, replayErr.type)
+            assertEquals("REPLAY_REJECTED", json.decodeFromJsonElement<ErrorPayload>(replayErr.payload!!).code)
+            resumed.client.close()
+        }
+
+        // 2. Sending encrypted frame using old pairingSecret without resume handshake -> RESUME_REQUIRED
+        val unresumedClient = TestWsClient(
+            "ws://127.0.0.1:$port",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+            httpClient
+        )
+        unresumedClient.connect()
+        assertEquals(true, unresumedClient.opened.poll(3, TimeUnit.SECONDS))
+        sendEncrypted(
+            session = PairedClientSession(unresumedClient, initial.deviceId, pairingSecret),
+            type = CompanionProtocol.TYPE_HELLO,
+            payload = json.encodeToJsonElement(HelloPayload()) as JsonObject
+        )
+        val resumeReqErr = json.decodeFromString<WireFrame>(unresumedClient.inboundText.poll(3, TimeUnit.SECONDS)!!)
+        assertEquals(CompanionProtocol.TYPE_ERROR, resumeReqErr.type)
+        assertEquals("RESUME_REQUIRED", json.decodeFromJsonElement<ErrorPayload>(resumeReqErr.payload!!).code)
+        unresumedClient.close()
+
+        // 3. 5 invalid resume.confirm proofs trigger RATE_LIMITED on 6th attempt
+        repeat(5) {
+            val badClient = TestWsClient(
+                "ws://127.0.0.1:$port",
+                "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+                httpClient
+            )
+            badClient.connect()
+            assertEquals(true, badClient.opened.poll(3, TimeUnit.SECONDS))
+            badClient.send(
+                json.encodeToString(
+                    WireFrame(
+                        type = CompanionProtocol.TYPE_RESUME_HELLO,
+                        deviceId = initial.deviceId,
+                        payload = json.encodeToJsonElement(
+                            ResumeHelloPayload(initial.deviceId, CompanionCrypto.randomBase64(16))
+                        ) as JsonObject
+                    )
+                )
+            )
+            badClient.inboundText.poll(3, TimeUnit.SECONDS) // resume.challenge
+            badClient.send(
+                json.encodeToString(
+                    WireFrame(
+                        type = CompanionProtocol.TYPE_RESUME_CONFIRM,
+                        deviceId = initial.deviceId,
+                        payload = json.encodeToJsonElement(ResumeConfirmPayload("tampered-proof")) as JsonObject
+                    )
+                )
+            )
+            val err = json.decodeFromString<WireFrame>(badClient.inboundText.poll(3, TimeUnit.SECONDS)!!)
+            assertEquals("RESUME_PROOF_INVALID", json.decodeFromJsonElement<ErrorPayload>(err.payload!!).code)
+            badClient.close()
+        }
+
+        val limitedClient = TestWsClient(
+            "ws://127.0.0.1:$port",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+            httpClient
+        )
+        limitedClient.connect()
+        assertEquals(true, limitedClient.opened.poll(3, TimeUnit.SECONDS))
+        limitedClient.send(
+            json.encodeToString(
+                WireFrame(
+                    type = CompanionProtocol.TYPE_RESUME_HELLO,
+                    deviceId = initial.deviceId,
+                    payload = json.encodeToJsonElement(
+                        ResumeHelloPayload(initial.deviceId, CompanionCrypto.randomBase64(16))
+                    ) as JsonObject
+                )
+            )
+        )
+        val rateLimited = json.decodeFromString<WireFrame>(limitedClient.inboundText.poll(3, TimeUnit.SECONDS)!!)
+        assertEquals("RATE_LIMITED", json.decodeFromJsonElement<ErrorPayload>(rateLimited.payload!!).code)
+        limitedClient.close()
+    }
+
+    @Test
+    fun `B2 pending in-flight tool call recovers via tool_query after socket drop and reconnect`() = runBlocking {
+        val port = startGatewayOnLoopback()
+        val firstSession = pairClient(port)
+        val pairingSecret = firstSession.aesKey
+
+        // Execute remote tool in background coroutine while dropping socket mid-flight
+        val toolCallDeferred = async(kotlinx.coroutines.Dispatchers.IO) {
+            gateway.executeRemoteTool(
+                toolName = "inspect_webpage",
+                requiredScope = CompanionScope.READ_PAGE_CONTEXT,
+                args = buildJsonObject { put("maxTextChars", 1000) },
+                timeoutMs = 8_000L
+            )
+        }
+
+        // First socket receives tool.request, then disconnects before replying
+        val reqFrame = readDecryptedOfType(firstSession, CompanionProtocol.TYPE_TOOL_REQUEST)
+        val reqPayload = json.decodeFromJsonElement<ToolRequestPayload>(reqFrame.payload!!)
+        assertEquals("inspect_webpage", reqPayload.toolName)
+        firstSession.client.close()
+
+        // Extension reconnects & resumes -> server automatically sends tool.query(callId)
+        val resumed = resumeClient(port, firstSession.deviceId, pairingSecret)
+        val queryFrame = readDecryptedOfType(resumed, CompanionProtocol.TYPE_TOOL_QUERY)
+        assertEquals(CompanionProtocol.TYPE_TOOL_QUERY, queryFrame.type)
+        val queryPayload = json.decodeFromJsonElement<ToolQueryPayload>(queryFrame.payload!!)
+        assertEquals(reqPayload.callId, queryPayload.callId)
+
+        // Extension replies with cached tool.result -> executeRemoteTool resolves cleanly without re-running!
+        val cachedResult = ToolResultPayload(
+            callId = reqPayload.callId,
+            toolName = "inspect_webpage",
+            success = true,
+            observed = "recovered-via-tool-query",
+            snapshot = WebPageSnapshot("https://recovered.example", "Recovered Page", "body"),
+            untrusted = true
+        )
+        sendEncrypted(
+            session = resumed,
+            type = CompanionProtocol.TYPE_TOOL_RESULT,
+            payload = json.encodeToJsonElement(cachedResult) as JsonObject
+        )
+
+        val resolved = toolCallDeferred.await()
+        assertNotNull(resolved)
+        assertTrue(resolved!!.success)
+        assertEquals("recovered-via-tool-query", resolved.observed)
+        resumed.client.close()
     }
 }

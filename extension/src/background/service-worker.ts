@@ -393,7 +393,7 @@ const readyPromise = (async () => {
   }
   await client.initializeFromStorage();
   if (chrome.alarms?.create) {
-    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
   }
 })();
 
@@ -425,7 +425,10 @@ export type SidePanelRequest =
   | { kind: "PANEL_SHARE_PAGE_CONTEXT" }
   | { kind: "PANEL_TAB_ACTION"; action: "list_tabs" | "open_tab" | "switch_tab" | "close_tab"; url?: string; tabId?: number; confirmed?: boolean }
   | { kind: "PANEL_SELECT_TARGET_TAB"; tabId: number }
-  | { kind: "PANEL_REQUEST_ALL_URLS" };
+  | { kind: "PANEL_REQUEST_ALL_URLS" }
+  | { kind: "PANEL_WAKE" };
+
+let lastWakeMs = 0;
 
 chrome.runtime.onMessage.addListener((msg: SidePanelRequest, _sender, sendResponse) => {
   if (!msg || typeof msg.kind !== "string" || !msg.kind.startsWith("PANEL_")) {
@@ -487,6 +490,15 @@ chrome.runtime.onMessage.addListener((msg: SidePanelRequest, _sender, sendRespon
         await client.refreshPermissionsAndTabs();
         sendResponse({ ok: true, snapshot: client.getSnapshot() });
         break;
+      case "PANEL_WAKE": {
+        const now = Date.now();
+        if (now - lastWakeMs >= 1000) {
+          lastWakeMs = now;
+          await client.wakeAndEnsureConnected();
+        }
+        sendResponse({ ok: true, snapshot: client.getSnapshot() });
+        break;
+      }
     }
   })();
   return true;

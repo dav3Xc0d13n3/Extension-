@@ -75,9 +75,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.ai.ApiHealthState
 import com.example.companion.CompanionServerState
 import com.example.companion.CompanionServerStatus
+import com.example.settings.BrowserLinkPreference
 import com.example.settings.ProviderSettings
 import com.example.settings.VoiceNarrationMode
 import com.example.ui.ConnectionTestState
@@ -140,6 +142,15 @@ fun SettingsScreen(
         preservePage: Boolean
     ) -> Unit,
     onUpdateVoiceSettings: (Boolean, VoiceNarrationMode) -> Unit,
+    onUpdateVoicePreferences: (Boolean, Boolean, Boolean, Float, Boolean) -> Unit = { _, _, _, _, _ -> },
+    isTtsSpeaking: Boolean = false,
+    onStopSpeaking: () -> Unit = {},
+    onUpdateAgentSafetySettings: (Int, BrowserLinkPreference, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
+    onUpdateAccessibilityAllowlist: (Set<String>) -> Unit = {},
+    onUpdateDailyUsageCaps: (Int, Int) -> Unit = { _, _ -> },
+    onExportSettingsJson: () -> String = { "{}" },
+    onImportSettingsJson: (String) -> Boolean = { false },
+    onRerunOnboarding: () -> Unit = {},
     onUpdateNotificationSettings: (Boolean, Boolean, Boolean, Boolean) -> Unit,
     companionStatus: CompanionServerStatus = CompanionServerStatus(),
     pairedDeviceCount: Int = 0,
@@ -183,6 +194,7 @@ fun SettingsScreen(
     var compPortDraft by remember(settings.companionPort) { mutableStateOf(settings.companionPort.toString()) }
     var compHoursDraft by remember(settings.companionSessionHours) { mutableStateOf(settings.companionSessionHours.toString()) }
     var showCompanionLanWarning by remember { mutableStateOf(false) }
+    var showAllowlistDialog by remember { mutableStateOf(false) }
 
     var pendingSecurityAction by remember { mutableStateOf<ConfirmSecurityAction?>(null) }
 
@@ -595,6 +607,16 @@ fun SettingsScreen(
                 }
             }
 
+            // 2b. Agent Safety, Plans & Browser Routing
+            item {
+                SettingsAgentSafetyCard(
+                    settings = settings,
+                    onSaveAgentSafety = onUpdateAgentSafetySettings,
+                    onUpdateDailyCaps = onUpdateDailyUsageCaps,
+                    onOpenAllowlistPicker = { showAllowlistDialog = true }
+                )
+            }
+
             // 3. Monitoring Defaults
             item {
                 NemoCard {
@@ -710,6 +732,13 @@ fun SettingsScreen(
                             )
                         }
                     }
+                    Spacer(Modifier.height(10.dp))
+                    SettingsVoiceDetailsControls(
+                        settings = settings,
+                        isTtsSpeaking = isTtsSpeaking,
+                        onUpdateVoicePreferences = onUpdateVoicePreferences,
+                        onStopSpeaking = onStopSpeaking
+                    )
                 }
             }
 
@@ -966,6 +995,15 @@ fun SettingsScreen(
                 }
             }
 
+            // 7b. Settings Export / Import (No Secrets) & Onboarding
+            item {
+                SettingsBackupTransferCard(
+                    onExportSettingsJson = onExportSettingsJson,
+                    onImportSettingsJson = onImportSettingsJson,
+                    onRerunOnboarding = onRerunOnboarding
+                )
+            }
+
             // 8. Usage, About & Diagnostics
             item {
                 NemoCard {
@@ -974,7 +1012,7 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Rounded.Analytics,
                         title = "API & Token Usage",
-                        subtitle = "Totals per day, per task, and warning thresholds",
+                        subtitle = "Totals per day, per task, daily caps, and warning thresholds",
                         badgeLabel = null,
                         badgeOk = true,
                         testTag = "settings_usage_row",
@@ -984,8 +1022,8 @@ fun SettingsScreen(
                     SettingsNavRow(
                         icon = Icons.Rounded.BugReport,
                         title = "About & Redacted Diagnostics",
-                        subtitle = "Export redacted logs (no API keys or cookies), view recovery events",
-                        badgeLabel = "v1.0",
+                        subtitle = "Export redacted logs (no API keys or cookies), crash reports & recovery events",
+                        badgeLabel = "v${BuildConfig.VERSION_NAME}",
                         badgeOk = true,
                         testTag = "settings_diagnostics_row",
                         onClick = onOpenDiagnostics
@@ -1070,6 +1108,17 @@ fun SettingsScreen(
                 TextButton(onClick = { showCompanionLanWarning = false }) {
                     Text("Cancel")
                 }
+            }
+        )
+    }
+
+    if (showAllowlistDialog) {
+        AccessibilityAllowlistDialog(
+            currentSelection = settings.accessibilityAllowlistPackages,
+            onDismiss = { showAllowlistDialog = false },
+            onSave = { selected ->
+                onUpdateAccessibilityAllowlist(selected)
+                showAllowlistDialog = false
             }
         )
     }

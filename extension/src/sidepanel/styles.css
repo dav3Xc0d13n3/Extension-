@@ -128,6 +128,22 @@ body,
   background: var(--text-muted);
 }
 
+.status-paused {
+  border-color: rgba(251, 191, 36, 0.45);
+  color: var(--warning);
+}
+.status-paused .status-dot {
+  background: var(--warning);
+}
+
+.status-needs_repair {
+  border-color: rgba(248, 113, 113, 0.45);
+  color: var(--error);
+}
+.status-needs_repair .status-dot {
+  background: var(--error);
+}
+
 .nav-tabs {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

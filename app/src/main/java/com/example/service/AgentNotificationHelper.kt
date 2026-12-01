@@ -202,6 +202,42 @@ class AgentNotificationHelper(
         return builder.build()
     }
 
+    fun buildCompanionAliveNotification(statusLabel: String, port: Int): Notification {
+        ensureChannels()
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            context,
+            9901,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val emergencyIntent = Intent(context, AgentForegroundService::class.java).apply {
+            action = AgentForegroundService.ACTION_EMERGENCY_STOP_ALL
+        }
+        val emergencyPending = PendingIntent.getService(
+            context,
+            9999,
+            emergencyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(context, CHANNEL_ACTIVE)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("NEMO AI Companion Active")
+            .setContentText("$statusLabel • 127.0.0.1:$port")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPending)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                context.getString(R.string.action_emergency_stop),
+                emergencyPending
+            )
+            .build()
+    }
+
     fun updateActiveNotification(
         taskId: Long,
         goal: String,

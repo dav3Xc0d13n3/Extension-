@@ -106,7 +106,10 @@ class AppContainer(context: Context) {
         settingsProvider = { settingsStore.settings.value }
     )
 
-    val accessibilityController: AccessibilityController = AndroidAccessibilityController(appContext)
+    val accessibilityController: AccessibilityController = AndroidAccessibilityController(
+        context = appContext,
+        allowedPackagesProvider = { settingsStore.settings.value.accessibilityAllowlistPackages }
+    )
 
     val appLauncher: AppLauncher = AndroidAppLauncher(appContext)
 
@@ -131,7 +134,8 @@ class AppContainer(context: Context) {
 
     val browserController: BrowserController = HybridBrowserController(
         webViewFallback = webViewBrowserController,
-        companionGateway = companionGateway
+        companionGateway = companionGateway,
+        allowWebViewFallbackProvider = { settingsStore.settings.value.companionAllowWebViewFallback }
     )
 
     val voiceInputController: VoiceInputController = AndroidSpeechInputController(
@@ -141,7 +145,8 @@ class AppContainer(context: Context) {
 
     val voiceOutputController: VoiceOutputController = AndroidVoiceOutputController(
         context = appContext,
-        logger = safeLogger
+        logger = safeLogger,
+        spokenEventDao = database.spokenEventDao()
     )
 
     val contextManager: ContextManager = ContextManager(
@@ -157,7 +162,11 @@ class AppContainer(context: Context) {
     )
 
     val toolRegistry: ToolRegistry = ToolRegistry.createFullRegistry(
-        urlLauncher = AndroidUrlLauncher(appContext),
+        urlLauncher = AndroidUrlLauncher(
+            context = appContext,
+            preferenceProvider = { settingsStore.settings.value.openLinksIn },
+            browserControllerProvider = { browserController }
+        ),
         accessibilityController = accessibilityController,
         appLauncher = appLauncher,
         browserController = browserController,

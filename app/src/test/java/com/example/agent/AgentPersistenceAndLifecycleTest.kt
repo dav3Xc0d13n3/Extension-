@@ -53,7 +53,8 @@ class AgentPersistenceAndLifecycleTest {
                 apiKey = "nvapi-test-1234",
                 baseUrl = ProviderSettings.DEFAULT_BASE_URL,
                 selectedModel = "test/model",
-                availableModels = listOf("test/model")
+                availableModels = listOf("test/model"),
+                askBeforeRunningPlans = false
             )
         )
         override val settings: StateFlow<ProviderSettings> = _settings

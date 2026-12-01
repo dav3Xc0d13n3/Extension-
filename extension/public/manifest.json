@@ -4,7 +4,6 @@
   "version": "1.0.0",
   "description": "Encrypted local companion extension for the NEMO AI Android agent.",
   "permissions": [
-    "sidePanel",
     "activeTab",
     "tabs",
     "scripting",
@@ -20,9 +19,6 @@
   ],
   "action": {
     "default_title": "Open NEMO AI Companion"
-  },
-  "side_panel": {
-    "default_path": "sidepanel.html"
   },
   "background": {
     "service_worker": "background.js",

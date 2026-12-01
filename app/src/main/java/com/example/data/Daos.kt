@@ -39,6 +39,9 @@ interface AgentTaskDao {
     @Query("DELETE FROM agent_tasks WHERE id = :taskId")
     suspend fun deleteTaskById(taskId: Long)
 
+    @Query("UPDATE agent_tasks SET status = 'PAUSED', errorMessage = :reason, updatedAt = :updatedAt WHERE status IN ('CREATED', 'PLANNING', 'RUNNING', 'RETRYING')")
+    suspend fun pauseAllActive(reason: String, updatedAt: Long): Int
+
     @Query("DELETE FROM agent_tasks WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')")
     suspend fun deleteAllHistoryTasks()
 }
@@ -147,6 +150,9 @@ interface UsageRecordDao {
     @Query("SELECT * FROM usage_records ORDER BY timestamp DESC, id DESC")
     suspend fun getAll(): List<UsageRecord>
 
+    @Query("SELECT * FROM usage_records WHERE timestamp >= :sinceMs ORDER BY timestamp DESC")
+    suspend fun getSince(sinceMs: Long): List<UsageRecord>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(record: UsageRecord): Long
 
@@ -171,8 +177,8 @@ interface PairedDeviceDao {
     @Query("UPDATE paired_devices SET scopesJson = :scopesJson WHERE id = :deviceId")
     suspend fun updateScopes(deviceId: String, scopesJson: String)
 
-    @Query("UPDATE paired_devices SET lastSeenAt = :lastSeenAt, lastInboundCounter = :lastInboundCounter WHERE id = :deviceId")
-    suspend fun updateActivity(deviceId: String, lastSeenAt: Long, lastInboundCounter: Long)
+    @Query("UPDATE paired_devices SET lastSeenAt = :lastSeenAt WHERE id = :deviceId")
+    suspend fun updateActivity(deviceId: String, lastSeenAt: Long)
 
     @Query("UPDATE paired_devices SET isRevoked = 1 WHERE id = :deviceId")
     suspend fun revoke(deviceId: String)
@@ -182,5 +188,17 @@ interface PairedDeviceDao {
 
     @Query("DELETE FROM paired_devices")
     suspend fun deleteAll()
+}
+
+@Dao
+interface SpokenEventDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM spoken_events WHERE eventId = :eventId)")
+    suspend fun exists(eventId: String): Boolean
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insert(event: SpokenEvent)
+
+    @Query("DELETE FROM spoken_events WHERE spokenAtMs < :cutoffMs")
+    suspend fun pruneBefore(cutoffMs: Long)
 }
 

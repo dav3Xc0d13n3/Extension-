@@ -74,7 +74,8 @@ class NemoAccessibilityService : AccessibilityService() {
 }
 
 class AndroidAccessibilityController(
-    private val context: Context
+    private val context: Context,
+    private val allowedPackagesProvider: () -> Set<String> = { emptySet() }
 ) : AccessibilityController {
 
     private val _isServiceEnabled = MutableStateFlow(NemoAccessibilityService.isEnabledInSystem(context))
@@ -100,6 +101,7 @@ class AndroidAccessibilityController(
         val service = requireService() ?: return serviceDisabledResult()
         val root = service.currentRootNode()
         val pkg = root?.packageName?.toString().orEmpty()
+        checkPackageAllowlist(pkg)?.let { return it }
         val snapshot = UiTreeSanitizer.buildCompactSnapshot(
             root = root?.let { AndroidUiNodeAdapter(it) },
             packageName = pkg
@@ -168,6 +170,7 @@ class AndroidAccessibilityController(
                 failureReason = "not accessible",
                 observed = "not accessible: active window exposes no accessible root node."
             )
+        checkPackageAllowlist(root.packageName?.toString().orEmpty())?.let { return it }
 
         val nodes = collectVisibleNodes(root)
         if (nodes.isEmpty()) {
@@ -222,6 +225,7 @@ class AndroidAccessibilityController(
                 failureReason = "not accessible",
                 observed = "not accessible: active window exposes no accessible root node."
             )
+        checkPackageAllowlist(root.packageName?.toString().orEmpty())?.let { return it }
 
         val nodes = collectVisibleNodes(root)
         if (nodes.isEmpty()) {
@@ -279,6 +283,7 @@ class AndroidAccessibilityController(
                 failureReason = "not accessible",
                 observed = "not accessible: active window exposes no accessible root node."
             )
+        checkPackageAllowlist(root.packageName?.toString().orEmpty())?.let { return it }
 
         val nodes = collectVisibleNodes(root)
         if (nodes.isEmpty()) {
@@ -340,9 +345,11 @@ class AndroidAccessibilityController(
         while (System.currentTimeMillis() <= deadline) {
             val root = service.currentRootNode()
             if (root != null) {
+                val pkg = root.packageName?.toString().orEmpty()
+                checkPackageAllowlist(pkg)?.let { return it }
                 val snapshot = UiTreeSanitizer.buildCompactSnapshot(
                     root = AndroidUiNodeAdapter(root),
-                    packageName = root.packageName?.toString().orEmpty()
+                    packageName = pkg
                 )
                 if (!snapshot.accessible) {
                     return AccessibilityOpResult(
@@ -396,6 +403,19 @@ class AndroidAccessibilityController(
             accessible = false,
             failureReason = "NEMO AI Accessibility Service is disabled. Ask the user to enable it in Accessibility Settings.",
             observed = "Accessibility Service is currently disabled."
+        )
+    }
+
+    private fun checkPackageAllowlist(packageName: String): AccessibilityOpResult? {
+        if (packageName.isBlank() || packageName == context.packageName) return null
+        val allowlist = allowedPackagesProvider()
+        if (allowlist.isEmpty()) return null
+        if (allowlist.contains(packageName)) return null
+        return AccessibilityOpResult(
+            success = false,
+            accessible = false,
+            failureReason = "ACCESSIBILITY_ALLOWLIST_BLOCKED: '$packageName' is not in NEMO AI Accessibility Allowlist.",
+            observed = "Blocked accessibility access for '$packageName'. Enable it in Settings > Accessibility Allowlist."
         )
     }
 

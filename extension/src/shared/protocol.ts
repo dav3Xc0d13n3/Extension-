@@ -59,6 +59,20 @@ export interface PairResponsePayload {
   expiresAt: number;
 }
 
+export interface ResumeHelloPayload {
+  deviceId: string;
+  clientNonce: string;
+}
+
+export interface ResumeChallengePayload {
+  serverNonce: string;
+  serverProof: string;
+}
+
+export interface ResumeConfirmPayload {
+  clientProof: string;
+}
+
 export interface TaskCreatePayload {
   goal: string;
   maxRequests?: number;
@@ -184,6 +198,10 @@ export interface ToolRequestPayload {
   args: Record<string, unknown>;
 }
 
+export interface ToolQueryPayload {
+  callId: string;
+}
+
 export interface ToolResultPayload {
   callId: string;
   toolName: string;
@@ -194,6 +212,7 @@ export interface ToolResultPayload {
   matches?: WebElementMatch[];
   tabs?: CompanionTabInfo[];
   requiresUserManualAction?: boolean;
+  inFlight?: boolean;
   untrusted: true;
 }
 
@@ -252,6 +271,8 @@ export type ConnectionState =
   | "pairing"
   | "connected"
   | "reconnecting"
+  | "paused"
+  | "needs_repair"
   | "error";
 
 export interface SidePanelStateSnapshot {
@@ -262,7 +283,9 @@ export interface SidePanelStateSnapshot {
   deviceName: string;
   grantedScopes: CompanionScope[];
   expiresAt: number | null;
+  connectedSinceMs: number | null;
   reconnectAttempt: number;
+  nextRetryDelayMs: number | null;
   maxReconnectAttempts: number;
   lastError: string | null;
   hasAllUrlsPermission: boolean;

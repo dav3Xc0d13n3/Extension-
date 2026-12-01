@@ -41,6 +41,9 @@ data class CompanionServerStatus(
     val allowLan: Boolean = false,
     val connectedDeviceCount: Int = 0,
     val connectedDeviceIds: Set<String> = emptySet(),
+    val connectedSinceMs: Long? = null,
+    val statusLabel: String = "Disconnected",
+    val reconnectAttempt: Int = 0,
     val lastError: String? = null
 )
 
@@ -67,12 +70,16 @@ object CompanionProtocol {
     // Protocol message types
     const val TYPE_HELLO = "hello"
     const val TYPE_PAIR = "pair"
+    const val TYPE_RESUME_HELLO = "resume.hello"
+    const val TYPE_RESUME_CHALLENGE = "resume.challenge"
+    const val TYPE_RESUME_CONFIRM = "resume.confirm"
     const val TYPE_ENCRYPTED = "encrypted"
     const val TYPE_TASK_CREATE = "task.create"
     const val TYPE_TASK_CONTROL = "task.control"
     const val TYPE_TASK_UPDATE = "task.update"
     const val TYPE_PAGE_CONTEXT = "page.context"
     const val TYPE_TOOL_REQUEST = "tool.request"
+    const val TYPE_TOOL_QUERY = "tool.query"
     const val TYPE_TOOL_RESULT = "tool.result"
     const val TYPE_CONFIRMATION_REQUEST = "confirmation.request"
     const val TYPE_CONFIRMATION_RESPONSE = "confirmation.response"
@@ -124,6 +131,23 @@ data class PairResponsePayload(
     val keyProof: String,
     val grantedScopes: List<String>,
     val expiresAt: Long
+)
+
+@Serializable
+data class ResumeHelloPayload(
+    val deviceId: String,
+    val clientNonce: String
+)
+
+@Serializable
+data class ResumeChallengePayload(
+    val serverNonce: String,
+    val serverProof: String
+)
+
+@Serializable
+data class ResumeConfirmPayload(
+    val clientProof: String
 )
 
 @Serializable
@@ -220,6 +244,11 @@ data class ToolRequestPayload(
 )
 
 @Serializable
+data class ToolQueryPayload(
+    val callId: String
+)
+
+@Serializable
 data class ToolResultPayload(
     val callId: String,
     val toolName: String,
@@ -230,6 +259,7 @@ data class ToolResultPayload(
     val matches: List<WebElementMatch> = emptyList(),
     val tabs: List<CompanionTabInfo> = emptyList(),
     val requiresUserManualAction: Boolean = false,
+    val inFlight: Boolean = false,
     val untrusted: Boolean = true
 )
 

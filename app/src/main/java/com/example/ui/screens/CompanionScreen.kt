@@ -154,15 +154,25 @@ fun CompanionScreen(
                             Text("Encrypted ECDH + AES-GCM bridge", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
                     }
-                    val (statusLabel, statusFg, statusBg) = when (companionStatus.state) {
-                        CompanionServerState.OFF -> Triple("OFF", TextMuted, CharcoalElevated)
-                        CompanionServerState.STARTING -> Triple("STARTING", StatusWarning, CharcoalElevated)
-                        CompanionServerState.LISTENING -> Triple(
-                            "${companionStatus.connectedDeviceCount} CONNECTED",
-                            if (companionStatus.connectedDeviceCount > 0) StatusSuccess else NeonCyan,
+                    val (statusLabel, statusFg, statusBg) = when {
+                        companionStatus.state == CompanionServerState.OFF -> Triple("OFF", TextMuted, CharcoalElevated)
+                        companionStatus.state == CompanionServerState.STARTING -> Triple("STARTING", StatusWarning, CharcoalElevated)
+                        companionStatus.state == CompanionServerState.ERROR -> Triple("ERROR", StatusError, CharcoalElevated)
+                        companionStatus.connectedDeviceCount > 0 -> Triple(
+                            companionStatus.statusLabel.ifBlank { "${companionStatus.connectedDeviceCount} CONNECTED" },
+                            StatusSuccess,
                             CyanContainer
                         )
-                        CompanionServerState.ERROR -> Triple("ERROR", StatusError, CharcoalElevated)
+                        companionStatus.statusLabel.contains("re-pair", ignoreCase = true) -> Triple(
+                            "NEEDS RE-PAIRING",
+                            StatusWarning,
+                            CharcoalElevated
+                        )
+                        else -> Triple(
+                            companionStatus.statusLabel.ifBlank { "WAITING" },
+                            NeonCyan,
+                            CyanContainer
+                        )
                     }
                     StatusPill(label = statusLabel, fg = statusFg, bg = statusBg)
                 }
@@ -180,7 +190,8 @@ fun CompanionScreen(
                             Text("Local Companion WebSocket Server", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                             Text(
                                 text = when (companionStatus.state) {
-                                    CompanionServerState.LISTENING -> "Listening on ${companionStatus.bindHost}:${companionStatus.port}"
+                                    CompanionServerState.LISTENING ->
+                                        "${companionStatus.statusLabel} • ws://${companionStatus.bindHost}:${companionStatus.port}"
                                     CompanionServerState.ERROR -> companionStatus.lastError ?: "Server error"
                                     else -> "Disabled by default (app works standalone)"
                                 },
@@ -427,13 +438,16 @@ fun CompanionScreen(
                 }
             }
 
-            // Browser Compatibility Note
+            // Browser Compatibility & Android Background Browsers Help Card
             item {
                 NemoCard {
-                    Text("Browser Compatibility", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
-                    Spacer(Modifier.height(4.dp))
+                    Text("Android Background Browsers (Important)", style = MaterialTheme.typography.titleSmall, color = NeonCyan)
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "Chrome for Android does not support desktop extensions. Use NEMO AI Companion on desktop Chrome (via ADB port forward or LAN binding) or in an extension-capable Chromium Android browser (e.g., Kiwi Browser) connecting over 127.0.0.1 on the same phone.",
+                        "• Android pauses or freezes browser extension service workers when Chrome/Kiwi moves into the background.\n" +
+                            "• Set both NEMO AI and your extension browser (e.g., Kiwi Browser) to Unrestricted battery usage in Android App Info.\n" +
+                            "• For long multi-step browser tasks on a phone, keep the browser visible in Android Split-Screen or switch back to the browser tab so the extension auto-resumes over 127.0.0.1.\n" +
+                            "• Standard Chrome for Android does not load extensions; use an extension-capable Chromium Android browser or desktop Chrome via LAN/ADB.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

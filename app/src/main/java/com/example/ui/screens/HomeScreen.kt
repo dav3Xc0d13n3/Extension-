@@ -115,6 +115,10 @@ fun HomeScreen(
     onOpenUsage: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onEmergencyStopAll: () -> Unit,
+    pendingCrashRecoveryNotice: Boolean = false,
+    onViewCrashReport: () -> Unit = {},
+    onDismissCrashRecoveryNotice: () -> Unit = {},
+    onPauseAllTasks: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var goalInput by rememberSaveable { mutableStateOf("") }
@@ -210,9 +214,52 @@ fun HomeScreen(
                 }
             }
 
+            if (pendingCrashRecoveryNotice) {
+                item {
+                    NemoCard(glowAccent = true) {
+                        Text(
+                            text = "Recovered From Previous Crash",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = StatusWarning
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Previously running tasks were safely paused at their last checkpoint. Review the redacted crash report in Diagnostics or tap Resume on a task.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onViewCrashReport,
+                                modifier = Modifier.weight(1f).height(48.dp).testTag("crash_banner_view_button"),
+                                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f))
+                            ) {
+                                Text("View Report", color = NeonCyan)
+                            }
+                            TextButton(
+                                onClick = onDismissCrashRecoveryNotice,
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("Dismiss", color = TextSecondary)
+                            }
+                        }
+                    }
+                }
+            }
+
             if (hasAnyActiveWork) {
                 item {
-                    EmergencyStopButton(onEmergencyStop = onEmergencyStopAll)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        EmergencyStopButton(onEmergencyStop = onEmergencyStopAll)
+                        OutlinedButton(
+                            onClick = onPauseAllTasks,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("home_pause_all_button"),
+                            border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.7f))
+                        ) {
+                            Text("Pause Everything (Save Checkpoints)", color = StatusWarning, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
 

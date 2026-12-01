@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -24,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -39,17 +43,22 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -112,9 +121,15 @@ fun AgentScreen(
     onClearVoiceError: () -> Unit,
     onClearCooldown: () -> Unit,
     onOpenSettings: () -> Unit,
+    onApprovePlan: (taskId: Long, editedSteps: List<Pair<String, String>>) -> Unit = { _, _ -> },
+    onCancelPlan: (Long) -> Unit = {},
+    onExportTrace: (AgentTask, List<TaskStep>, List<TaskEvent>) -> String = { _, _, _ -> "" },
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var showRaiseBudgetFor by remember { mutableStateOf<AgentTask?>(null) }
+    var showTraceView by remember { mutableStateOf(false) }
+    var traceCopyFeedback by remember { mutableStateOf<String?>(null) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     Box(
@@ -201,11 +216,20 @@ fun AgentScreen(
                         )
                         if (selectedTask.status == TaskStatus.WAITING_FOR_USER) {
                             item {
-                                ConfirmationBanner(
-                                    task = selectedTask,
-                                    onApprove = { onConfirm(selectedTask.id, true) },
-                                    onDeny = { onConfirm(selectedTask.id, false) }
-                                )
+                                if (selectedTask.planApprovalPending) {
+                                    PlanPreviewCard(
+                                        task = selectedTask,
+                                        steps = steps,
+                                        onApprovePlan = { edited -> onApprovePlan(selectedTask.id, edited) },
+                                        onCancelPlan = { onCancelPlan(selectedTask.id) }
+                                    )
+                                } else {
+                                    ConfirmationBanner(
+                                        task = selectedTask,
+                                        onApprove = { onConfirm(selectedTask.id, true) },
+                                        onDeny = { onConfirm(selectedTask.id, false) }
+                                    )
+                                }
                             }
                         }
                         if (budgetExhausted && selectedTask.status == TaskStatus.PAUSED) {
@@ -223,9 +247,24 @@ fun AgentScreen(
                         modifier = Modifier.weight(1f).fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        planStepsItem(steps)
-                        recoveryEventsItems(recoveryEvents, timeFmt)
-                        toolEventsItems(events, timeFmt)
+                        traceHeaderItem(
+                            showTraceView = showTraceView,
+                            traceCopyFeedback = traceCopyFeedback,
+                            onSelectTraceMode = { showTraceView = it },
+                            onCopyTrace = {
+                                val trace = onExportTrace(selectedTask, steps, events)
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("NEMO AI Trace #${selectedTask.id}", trace))
+                                traceCopyFeedback = "Copied redacted execution trace to clipboard."
+                            }
+                        )
+                        if (showTraceView) {
+                            executionTraceItems(steps, timeFmt)
+                        } else {
+                            planStepsItem(steps)
+                            recoveryEventsItems(recoveryEvents, timeFmt)
+                            toolEventsItems(events, timeFmt)
+                        }
                     }
                 }
             } else {
@@ -262,11 +301,20 @@ fun AgentScreen(
                     )
                     if (selectedTask.status == TaskStatus.WAITING_FOR_USER) {
                         item {
-                            ConfirmationBanner(
-                                task = selectedTask,
-                                onApprove = { onConfirm(selectedTask.id, true) },
-                                onDeny = { onConfirm(selectedTask.id, false) }
-                            )
+                            if (selectedTask.planApprovalPending) {
+                                PlanPreviewCard(
+                                    task = selectedTask,
+                                    steps = steps,
+                                    onApprovePlan = { edited -> onApprovePlan(selectedTask.id, edited) },
+                                    onCancelPlan = { onCancelPlan(selectedTask.id) }
+                                )
+                            } else {
+                                ConfirmationBanner(
+                                    task = selectedTask,
+                                    onApprove = { onConfirm(selectedTask.id, true) },
+                                    onDeny = { onConfirm(selectedTask.id, false) }
+                                )
+                            }
                         }
                     }
                     if (budgetExhausted && selectedTask.status == TaskStatus.PAUSED) {
@@ -278,9 +326,24 @@ fun AgentScreen(
                         }
                     }
                     streamingAndOutputItem(selectedTask, streamingState, isStreamingThisTask)
-                    planStepsItem(steps)
-                    recoveryEventsItems(recoveryEvents, timeFmt)
-                    toolEventsItems(events, timeFmt)
+                    traceHeaderItem(
+                        showTraceView = showTraceView,
+                        traceCopyFeedback = traceCopyFeedback,
+                        onSelectTraceMode = { showTraceView = it },
+                        onCopyTrace = {
+                            val trace = onExportTrace(selectedTask, steps, events)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("NEMO AI Trace #${selectedTask.id}", trace))
+                            traceCopyFeedback = "Copied redacted execution trace to clipboard."
+                        }
+                    )
+                    if (showTraceView) {
+                        executionTraceItems(steps, timeFmt)
+                    } else {
+                        planStepsItem(steps)
+                        recoveryEventsItems(recoveryEvents, timeFmt)
+                        toolEventsItems(events, timeFmt)
+                    }
                 }
             }
         }
@@ -740,3 +803,196 @@ private fun LazyListScope.toolEventsItems(
         }
     }
 }
+
+@Composable
+private fun PlanPreviewCard(
+    task: AgentTask,
+    steps: List<TaskStep>,
+    onApprovePlan: (List<Pair<String, String>>) -> Unit,
+    onCancelPlan: () -> Unit
+) {
+    val editableSteps = remember(task.id, steps.size) {
+        mutableStateListOf<Pair<String, String>>().apply {
+            steps.forEach { add(it.title to it.description) }
+        }
+    }
+
+    NemoCard(glowAccent = true) {
+        Text(
+            text = "Plan Preview — Approval Required",
+            style = MaterialTheme.typography.titleMedium,
+            color = StatusWarning
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "Review or edit the planned steps before NEMO AI executes any tools.",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary
+        )
+        Spacer(Modifier.height(10.dp))
+        editableSteps.forEachIndexed { idx, pair ->
+            OutlinedTextField(
+                value = pair.first,
+                onValueChange = { newTitle -> editableSteps[idx] = newTitle to pair.second },
+                label = { Text("Step ${idx + 1}") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 3.dp)
+                    .testTag("plan_preview_step_input_$idx")
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = onCancelPlan,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("cancel_plan_button"),
+                border = BorderStroke(1.dp, StatusError.copy(alpha = 0.7f))
+            ) {
+                Text("Cancel", color = StatusError)
+            }
+            Button(
+                onClick = { onApprovePlan(editableSteps.toList()) },
+                modifier = Modifier.weight(1f).height(48.dp).testTag("approve_plan_button"),
+                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = DeepObsidian)
+            ) {
+                Text("Approve & Run", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+private fun LazyListScope.traceHeaderItem(
+    showTraceView: Boolean,
+    traceCopyFeedback: String?,
+    onSelectTraceMode: (Boolean) -> Unit,
+    onCopyTrace: () -> Unit
+) {
+    item {
+        NemoCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !showTraceView,
+                        onClick = { onSelectTraceMode(false) },
+                        label = { Text("Plan & Logs") },
+                        modifier = Modifier.testTag("agent_mode_plan_chip"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanContainer,
+                            selectedLabelColor = NeonCyan
+                        )
+                    )
+                    FilterChip(
+                        selected = showTraceView,
+                        onClick = { onSelectTraceMode(true) },
+                        label = { Text("Execution Trace") },
+                        modifier = Modifier.testTag("agent_mode_trace_chip"),
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanContainer,
+                            selectedLabelColor = NeonCyan
+                        )
+                    )
+                }
+                OutlinedButton(
+                    onClick = onCopyTrace,
+                    modifier = Modifier.height(40.dp).testTag("copy_trace_button"),
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp), tint = NeonCyan)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy Trace", color = NeonCyan, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            traceCopyFeedback?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, style = MaterialTheme.typography.labelSmall, color = StatusSuccess)
+            }
+        }
+    }
+}
+
+private fun LazyListScope.executionTraceItems(
+    steps: List<TaskStep>,
+    timeFmt: SimpleDateFormat
+) {
+    if (steps.isEmpty()) {
+        item {
+            NemoCard {
+                Text("No executed steps in trace yet.", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+            }
+        }
+        return
+    }
+    items(steps, key = { "trace_${it.id}_${it.stepIndex}" }) { step ->
+        val badgeColor = when (step.outcomeState) {
+            "VERIFIED", "EXECUTED" -> StatusSuccess
+            "LAUNCHED" -> ElectricVioletSoft
+            "FAILED" -> StatusError
+            else -> TextMuted
+        }
+        Surface(
+            color = CharcoalElevated.copy(alpha = 0.7f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, CharcoalBorder),
+            modifier = Modifier.fillMaxWidth().testTag("trace_step_item")
+        ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "#${step.stepIndex + 1} ${step.title}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = step.outcomeState,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeColor
+                    )
+                }
+                if (!step.toolName.isNullOrBlank()) {
+                    Text(
+                        text = "tool: ${step.toolName} (${step.status.name})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = NeonCyan
+                    )
+                }
+                if (step.redactedArgs.isNotBlank()) {
+                    Text(
+                        text = "args: ${step.redactedArgs}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = TextSecondary
+                    )
+                }
+                if (!step.toolOutput.isNullOrBlank()) {
+                    Text(
+                        text = "result: ${step.toolOutput.take(360)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                }
+                step.completedAt?.let { doneMs ->
+                    Text(
+                        text = "completed: ${timeFmt.format(Date(doneMs))}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+            }
+        }
+    }
+}
+

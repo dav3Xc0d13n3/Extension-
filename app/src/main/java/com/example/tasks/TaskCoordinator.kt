@@ -26,6 +26,7 @@ interface AgentServiceController {
     fun requestStartSessionMonitoring(sessionId: Long) {}
     fun requestEmergencyStopAll() {}
     fun requestRestoreAll() {}
+    fun requestEnsureCompanionAlive() {}
 }
 
 class TaskCoordinator(
@@ -50,13 +51,15 @@ class TaskCoordinator(
         maxRequests: Int? = null,
         maxTokens: Int? = null,
         maxDurationSec: Int? = null,
-        maxRetries: Int? = null
+        maxRetries: Int? = null,
+        maxIterations: Int? = null
     ): Long {
         val settings = settingsStore.settings.value
         val reqBudget = (maxRequests ?: settings.defaultMaxRequests).coerceIn(1, 200)
         val tokBudget = (maxTokens ?: settings.defaultMaxTokens).coerceIn(500, 1_000_000)
         val durBudgetMs = (maxDurationSec ?: settings.defaultMaxDurationSec).coerceIn(15, 3600) * 1000L
         val retryBudget = (maxRetries ?: settings.defaultMaxRetries).coerceIn(1, 30)
+        val iterBudget = (maxIterations ?: settings.maxIterationsPerTask).coerceIn(1, 100)
 
         val taskId = taskRepository.createTask(
             goal = goal,
@@ -65,7 +68,8 @@ class TaskCoordinator(
             maxTokens = tokBudget,
             maxDurationMs = durBudgetMs,
             maxRetries = retryBudget,
-            maxReplans = settings.maxReplansPerTask
+            maxReplans = settings.maxReplansPerTask,
+            maxIterations = iterBudget
         )
         serviceController.requestStartTask(taskId)
         return taskId
@@ -106,6 +110,97 @@ class TaskCoordinator(
         return job
     }
 
+    suspend fun approvePlan(
+        taskId: Long,
+        editedSteps: List<Pair<String, String>>? = null
+    ): Boolean {
+        val task = taskRepository.getTask(taskId) ?: return false
+        if (task.status != TaskStatus.WAITING_FOR_USER || !task.planApprovalPending) return false
+
+        val finalSteps = if (!editedSteps.isNullOrEmpty()) {
+            val replaced = editedSteps.mapIndexed { idx, (title, desc) ->
+                com.example.data.TaskStep(
+                    taskId = taskId,
+                    stepIndex = idx,
+                    phase = com.example.data.StepPhase.EXECUTE,
+                    title = title.trim().ifBlank { "Step ${idx + 1}" },
+                    description = desc.trim().ifBlank { title.trim().ifBlank { "Step ${idx + 1}" } },
+                    status = com.example.data.StepStatus.PENDING
+                )
+            }
+            taskRepository.replacePlanSteps(taskId, replaced)
+            replaced
+        } else {
+            taskRepository.getSteps(taskId)
+        }
+
+        val messages = mutableListOf(
+            ChatMessageDto(role = "system", content = com.example.agent.PromptSecurity.SYSTEM_PROMPT),
+            ChatMessageDto(
+                role = "user",
+                content = com.example.agent.PromptSecurity.buildExecutionContextPrompt(task.goal, finalSteps)
+            )
+        )
+        val serializedConv = json.encodeToString(messages)
+        val updated = task.copy(
+            status = TaskStatus.RUNNING,
+            planApprovalPending = false,
+            planJson = json.encodeToString(finalSteps.map { it.title }),
+            totalSteps = finalSteps.size,
+            currentStepIndex = 0,
+            pendingConfirmationPrompt = null,
+            pendingConfirmationAction = null,
+            pendingConfirmationRisk = null,
+            pendingConfirmationToolCallId = null,
+            pendingConfirmationActionKey = null,
+            confirmationDecision = "APPROVED",
+            conversationJson = serializedConv,
+            errorMessage = null
+        )
+        taskRepository.updateTask(updated)
+        taskRepository.logEvent(
+            taskId = taskId,
+            eventType = "PLAN",
+            title = "Plan approved by user (${finalSteps.size} steps)",
+            detail = finalSteps.joinToString("\n") { "${it.stepIndex + 1}. ${it.title}" }
+        )
+        taskRepository.saveCheckpoint(
+            taskId = taskId,
+            stepIndex = 0,
+            phase = com.example.data.StepPhase.SAVE,
+            summary = "Plan approved by user",
+            conversationJson = serializedConv,
+            usedRequests = updated.usedRequests,
+            usedTokens = updated.usedTokens,
+            elapsedDurationMs = updated.elapsedDurationMs
+        )
+        agentEngine.clearSignals(taskId)
+        serviceController.requestStartTask(taskId)
+        return true
+    }
+
+    suspend fun cancelPlan(taskId: Long) {
+        val task = taskRepository.getTask(taskId) ?: return
+        if (task.status.isTerminal) return
+        taskRepository.updateTask(
+            task.copy(
+                status = TaskStatus.CANCELLED,
+                planApprovalPending = false,
+                pendingConfirmationPrompt = null,
+                pendingConfirmationActionKey = null,
+                confirmationDecision = "DENIED",
+                errorMessage = "Plan cancelled by user before execution"
+            )
+        )
+        taskRepository.getSteps(taskId)
+            .filter { it.status == com.example.data.StepStatus.PENDING || it.status == com.example.data.StepStatus.RUNNING }
+            .forEach { step ->
+                taskRepository.updateStep(step.copy(status = com.example.data.StepStatus.CANCELLED))
+            }
+        taskRepository.logEvent(taskId, "STATUS", "Plan cancelled", "User cancelled task at plan preview")
+        serviceController.requestStopIfNoActiveTasks()
+    }
+
     suspend fun pauseTask(taskId: Long) {
         agentEngine.signalPause(taskId)
         val task = taskRepository.getTask(taskId) ?: return
@@ -115,6 +210,22 @@ class TaskCoordinator(
         }
         runningJobs[taskId]?.cancel()
         runningJobs.remove(taskId)
+        serviceController.requestStopIfNoActiveTasks()
+    }
+
+    suspend fun pauseAllTasks(reason: String = "Paused all active tasks by user") {
+        val open = taskRepository.openTasks.first()
+        open.forEach { task ->
+            agentEngine.signalPause(task.id)
+            if (!task.status.isTerminal && task.status != TaskStatus.PAUSED) {
+                taskRepository.updateStatus(task.id, TaskStatus.PAUSED, errorMessage = reason)
+                taskRepository.logEvent(task.id, "STATUS", "Paused everything", reason)
+            }
+            runningJobs[task.id]?.cancel()
+            runningJobs.remove(task.id)
+        }
+        runningJobs.values.forEach { it.cancel() }
+        runningJobs.clear()
         serviceController.requestStopIfNoActiveTasks()
     }
 
@@ -240,6 +351,10 @@ class TaskCoordinator(
     suspend fun submitConfirmation(taskId: Long, approved: Boolean) {
         val task = taskRepository.getTask(taskId) ?: return
         if (task.status != TaskStatus.WAITING_FOR_USER) return
+        if (task.planApprovalPending) {
+            if (approved) approvePlan(taskId) else cancelPlan(taskId)
+            return
+        }
 
         val decisionLabel = if (approved) "APPROVED" else "DENIED"
         val messages = runCatching {
@@ -301,16 +416,20 @@ class TaskCoordinator(
                     signal = FailureSignal.ProcessRecreationSignal(
                         taskId = task.id,
                         sourceLabel = "AppLaunch",
-                        detail = "Restored interrupted task #${task.id} from Room checkpoint"
+                        detail = "Task #${task.id} safely transitioned to PAUSED after unexpected stop/crash"
                     )
+                )
+                taskRepository.updateStatus(
+                    taskId = task.id,
+                    status = TaskStatus.PAUSED,
+                    errorMessage = "Paused safely after unexpected stop or crash. Tap Resume to continue."
                 )
                 taskRepository.logEvent(
                     taskId = task.id,
                     eventType = "RECOVERY",
-                    title = "Recovering interrupted task",
-                    detail = "Resuming from last Room checkpoint after process restart"
+                    title = "Paused safely on restart",
+                    detail = "Previously running task was recovered into PAUSED state; tap Resume to continue from last checkpoint."
                 )
-                serviceController.requestStartTask(task.id)
             }
         }
     }

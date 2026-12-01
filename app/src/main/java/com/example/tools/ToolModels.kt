@@ -20,6 +20,7 @@ data class ToolResult(
     val success: Boolean,
     val output: String,
     val isError: Boolean = !success,
+    val outcomeState: String? = null,
     val requiresUserAction: Boolean = false,
     val confirmationPrompt: String? = null,
     val confirmationActionSummary: String? = null,

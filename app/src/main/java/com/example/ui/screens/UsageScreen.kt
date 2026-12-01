@@ -23,8 +23,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -68,6 +71,8 @@ fun UsageScreen(
     onOpenSettings: () -> Unit,
     onClearCooldown: () -> Unit,
     onInspectTask: (Long) -> Unit,
+    onPauseAllTasks: () -> Unit = {},
+    hasActiveTasks: Boolean = false,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -78,10 +83,16 @@ fun UsageScreen(
     val totalRequests = dailySummaries.sumOf { it.requests }
     val totalTokens = dailySummaries.sumOf { it.totalTokens }
     val todaySummary = dailySummaries.firstOrNull()
+    val todayRequests = todaySummary?.requests ?: 0
     val todayTokens = todaySummary?.totalTokens ?: 0
     val threshold = settings.usageWarningThresholdTokens.coerceAtLeast(1000)
+    val dailyReqCap = settings.dailyRequestCap.coerceAtLeast(1)
+    val dailyTokCap = settings.dailyTokenCap.coerceAtLeast(1000)
     val warningFraction = (todayTokens.toFloat() / threshold.toFloat()).coerceIn(0f, 1f)
+    val reqCapFraction = (todayRequests.toFloat() / dailyReqCap.toFloat()).coerceIn(0f, 1f)
+    val tokCapFraction = (todayTokens.toFloat() / dailyTokCap.toFloat()).coerceIn(0f, 1f)
     val isOverThreshold = todayTokens >= threshold
+    val isOverDailyCap = todayRequests >= dailyReqCap || todayTokens >= dailyTokCap
 
     Box(
         modifier = modifier
@@ -222,6 +233,34 @@ fun UsageScreen(
                             color = StatusWarning,
                             modifier = Modifier.testTag("usage_threshold_warning_text")
                         )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = "Daily Hard Caps (Req: $todayRequests/$dailyReqCap • Tok: $todayTokens/$dailyTokCap)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isOverDailyCap) StatusWarning else TextSecondary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = { maxOf(reqCapFraction, tokCapFraction) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = if (isOverDailyCap) StatusWarning else ElectricVioletSoft,
+                        trackColor = CharcoalElevated
+                    )
+                    if (hasActiveTasks) {
+                        Spacer(Modifier.height(12.dp))
+                        Button(
+                            onClick = onPauseAllTasks,
+                            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("usage_pause_everything_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = StatusWarning, contentColor = DeepObsidian)
+                        ) {
+                            Icon(Icons.Rounded.PauseCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Pause Everything (Keep Checkpoints)", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

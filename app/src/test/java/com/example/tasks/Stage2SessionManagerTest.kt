@@ -344,7 +344,12 @@ class Stage2SessionManagerTest {
 
         // Open with Room v2 + MIGRATION_1_2
         val migratedDb = Room.databaseBuilder(context, NemoDatabase::class.java, dbName)
-            .addMigrations(NemoDatabase.MIGRATION_1_2, NemoDatabase.MIGRATION_2_3, NemoDatabase.MIGRATION_3_4)
+            .addMigrations(
+                NemoDatabase.MIGRATION_1_2,
+                NemoDatabase.MIGRATION_2_3,
+                NemoDatabase.MIGRATION_3_4,
+                NemoDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -361,7 +366,12 @@ class Stage2SessionManagerTest {
 
         // Reopen database cleanly after simulated process recreation & recover session
         val reopenedDb = Room.databaseBuilder(context, NemoDatabase::class.java, dbName)
-            .addMigrations(NemoDatabase.MIGRATION_1_2, NemoDatabase.MIGRATION_2_3, NemoDatabase.MIGRATION_3_4)
+            .addMigrations(
+                NemoDatabase.MIGRATION_1_2,
+                NemoDatabase.MIGRATION_2_3,
+                NemoDatabase.MIGRATION_3_4,
+                NemoDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
         val reopenedRepo = SessionRepository(reopenedDb.browserSessionDao())

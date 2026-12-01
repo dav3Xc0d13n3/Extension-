@@ -1,11 +1,13 @@
 import {
+  base64ToBytes,
   buildAad,
   bytesToBase64,
-  base64ToBytes,
   computeEcdhSharedSecret,
   computeKeyProof,
+  computeResumeProof,
   constantTimeEqualStrings,
   decryptAesGcm,
+  derivePerConnectionSessionKey,
   deriveSessionKeys,
   encryptAesGcm,
   exportPublicKeySpkiB64,
@@ -24,16 +26,19 @@ import {
   ErrorPayload,
   HelloPayload,
   isValidProtocolFrame,
-  MonitoredSessionSummary,
   PageContextPayload,
   PairRequestPayload,
   PairResponsePayload,
   PROTOCOL_VERSION,
+  ResumeChallengePayload,
+  ResumeConfirmPayload,
+  ResumeHelloPayload,
   SessionStatusPayload,
   SidePanelStateSnapshot,
   TaskControlPayload,
   TaskCreatePayload,
   TaskUpdatePayload,
+  ToolQueryPayload,
   ToolRequestPayload,
   ToolResultPayload,
   WireFrame,
@@ -41,12 +46,9 @@ import {
 import { computeReconnectDelayMs, DEFAULT_RECONNECT_POLICY } from "../shared/reconnect";
 import {
   clearCompanionMeta,
-  clearSessionSecrets,
   CompanionConfigMetadata,
   loadCompanionMeta,
-  loadSessionSecrets,
   saveCompanionMeta,
-  saveSessionSecrets,
 } from "../shared/storage";
 
 export type PanelListener = (snapshot: SidePanelStateSnapshot) => void;
@@ -58,20 +60,42 @@ export interface BrowserBridge {
   openTab(url: string): Promise<CompanionTabInfo>;
   switchTab(tabId: number): Promise<void>;
   closeTab(tabId: number): Promise<void>;
-  executeOnActiveTab(toolName: string, args: Record<string, unknown>): Promise<Omit<ToolResultPayload, "callId" | "toolName">>;
+  executeOnActiveTab(
+    toolName: string,
+    args: Record<string, unknown>
+  ): Promise<Omit<ToolResultPayload, "callId" | "toolName">>;
   captureActivePageContext(): Promise<PageContextPayload | null>;
   getUiMode?: () => "sidepanel" | "tab";
   getTargetTabInfo?: () => Promise<CompanionTabInfo | null>;
   setTargetTab?: (tabId: number) => Promise<void>;
 }
 
+export interface CompanionClientOptions {
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  maxCachedToolResults?: number;
+  webSocketFactory?: (url: string) => WebSocket;
+}
+
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_CACHED_RESULTS = 100;
+
 export class CompanionClient {
   private ws: WebSocket | null = null;
+  private pairingSecretBytes: Uint8Array | null = null;
   private aesKeyBytes: Uint8Array | null = null;
   private outboundCounter = 0;
   private replayGuard = new ReplayCounterGuard(0);
+
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
   private manualDisconnect = false;
+  private inFlightCalls = new Set<string>();
+  private completedToolResults = new Map<string, ToolResultPayload>();
+
   private pendingPair: {
     code: string;
     host: string;
@@ -82,6 +106,16 @@ export class CompanionClient {
     clientNonce: string;
   } | null = null;
 
+  private pendingResume: {
+    deviceId: string;
+    clientNonce: string;
+  } | null = null;
+
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly maxCachedToolResults: number;
+  private readonly createSocket: (url: string) => WebSocket;
+
   private state: SidePanelStateSnapshot = {
     connectionState: "disconnected",
     host: "127.0.0.1",
@@ -90,8 +124,10 @@ export class CompanionClient {
     deviceName: "Chrome Companion",
     grantedScopes: [],
     expiresAt: null,
+    connectedSinceMs: null,
     reconnectAttempt: 0,
-    maxReconnectAttempts: DEFAULT_RECONNECT_POLICY.maxAttempts,
+    nextRetryDelayMs: null,
+    maxReconnectAttempts: 0,
     lastError: null,
     hasAllUrlsPermission: false,
     activeTask: null,
@@ -111,7 +147,15 @@ export class CompanionClient {
 
   private listeners = new Set<PanelListener>();
 
-  constructor(private readonly browser: BrowserBridge) {}
+  constructor(
+    private readonly browser: BrowserBridge,
+    options: CompanionClientOptions = {}
+  ) {
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.maxCachedToolResults = options.maxCachedToolResults ?? DEFAULT_MAX_CACHED_RESULTS;
+    this.createSocket = options.webSocketFactory ?? ((url: string) => new WebSocket(url));
+  }
 
   subscribe(listener: PanelListener): () => void {
     this.listeners.add(listener);
@@ -132,7 +176,6 @@ export class CompanionClient {
   async initializeFromStorage(): Promise<void> {
     const hasPerms = await this.browser.getAllUrlsGranted();
     const meta = await loadCompanionMeta();
-    const secrets = await loadSessionSecrets();
     const tabs = await this.browser.listTabs().catch(() => []);
     const uiMode = this.browser.getUiMode ? this.browser.getUiMode() : "sidepanel";
     const targetTab = this.browser.getTargetTabInfo
@@ -147,14 +190,15 @@ export class CompanionClient {
       targetTab,
     };
 
-    if (meta && secrets && secrets.deviceId === meta.deviceId) {
+    if (meta && meta.deviceId && meta.pairingSecretB64) {
       if (Date.now() > meta.expiresAt) {
-        await this.clearStoredCredentials("Paired session expired (24h TTL). Pair again on Android.");
+        await this.clearStoredCredentials("Paired session expired. Pair again on Android.", "needs_repair");
         return;
       }
-      this.aesKeyBytes = base64ToBytes(secrets.aesKeyB64);
-      this.outboundCounter = secrets.outboundCounter;
-      this.replayGuard = new ReplayCounterGuard(secrets.lastInboundCounter);
+      this.pairingSecretBytes = base64ToBytes(meta.pairingSecretB64);
+      this.aesKeyBytes = null;
+      this.outboundCounter = 0;
+      this.replayGuard = new ReplayCounterGuard(0);
       this.state = {
         ...this.state,
         host: meta.host,
@@ -205,6 +249,7 @@ export class CompanionClient {
       return;
     }
     this.clearReconnectTimer();
+    this.stopHeartbeatTimers();
     this.closeSocketOnly();
     this.manualDisconnect = false;
 
@@ -230,11 +275,13 @@ export class CompanionClient {
       port: params.port,
       lastError: null,
       reconnectAttempt: 0,
+      nextRetryDelayMs: null,
+      connectedSinceMs: null,
     });
 
     const url = `ws://${cleanHost}:${params.port}`;
     try {
-      const socket = new WebSocket(url);
+      const socket = this.createSocket(url);
       this.ws = socket;
 
       socket.onopen = () => {
@@ -266,7 +313,7 @@ export class CompanionClient {
   }
 
   async connectExisting(): Promise<void> {
-    if (!this.aesKeyBytes || !this.state.deviceId) {
+    if (!this.pairingSecretBytes || !this.state.deviceId) {
       this.setState({
         connectionState: "disconnected",
         lastError: "Not paired yet. Enter an 8-digit pairing code from Android.",
@@ -274,29 +321,49 @@ export class CompanionClient {
       return;
     }
     if (this.state.expiresAt && Date.now() > this.state.expiresAt) {
-      await this.clearStoredCredentials("Paired session expired. Generate a new code on Android.");
+      await this.clearStoredCredentials("Paired session expired. Generate a new code on Android.", "needs_repair");
       return;
     }
 
     this.clearReconnectTimer();
+    this.stopHeartbeatTimers();
     this.closeSocketOnly();
     this.manualDisconnect = false;
+    this.aesKeyBytes = null;
+    this.outboundCounter = 0;
+    this.replayGuard = new ReplayCounterGuard(0);
     await this.saveDesiredConnected(true);
 
     this.setState({
       connectionState: this.state.reconnectAttempt > 0 ? "reconnecting" : "connecting",
       lastError: null,
+      connectedSinceMs: null,
     });
 
     const url = `ws://${this.state.host}:${this.state.port}`;
     try {
-      const socket = new WebSocket(url);
+      const socket = this.createSocket(url);
       this.ws = socket;
-      socket.onopen = async () => {
-        await this.sendEncrypted("hello", {
-          clientName: this.state.deviceName,
-          clientVersion: "1.0.0",
-        } satisfies HelloPayload as unknown as Record<string, unknown>);
+      socket.onopen = () => {
+        if (!this.state.deviceId) return;
+        const clientNonce = randomBase64(16);
+        this.pendingResume = {
+          deviceId: this.state.deviceId,
+          clientNonce,
+        };
+        const helloPayload: ResumeHelloPayload = {
+          deviceId: this.state.deviceId,
+          clientNonce,
+        };
+        const frame: WireFrame = {
+          protocolVersion: PROTOCOL_VERSION,
+          type: "resume.hello",
+          requestId: crypto.randomUUID(),
+          timestampMs: Date.now(),
+          deviceId: this.state.deviceId,
+          payload: helloPayload as unknown as Record<string, unknown>,
+        };
+        socket.send(JSON.stringify(frame));
       };
       this.attachSocketHandlers(socket);
     } catch (err) {
@@ -307,34 +374,62 @@ export class CompanionClient {
   async disconnect(): Promise<void> {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
+    this.stopHeartbeatTimers();
     this.pendingPair = null;
+    this.pendingResume = null;
     await this.saveDesiredConnected(false);
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.aesKeyBytes && this.state.deviceId) {
-      await this.sendEncrypted("session.status", { action: "disconnect" } satisfies SessionStatusPayload as unknown as Record<string, unknown>).catch(() => undefined);
+      await this.sendEncrypted(
+        "session.status",
+        { action: "disconnect" } satisfies SessionStatusPayload as unknown as Record<string, unknown>
+      ).catch(() => undefined);
     }
     this.closeSocketOnly();
+    this.aesKeyBytes = null;
     this.setState({
       connectionState: "disconnected",
+      connectedSinceMs: null,
       reconnectAttempt: 0,
+      nextRetryDelayMs: null,
       lastError: null,
     });
   }
 
-  async unpairAndClear(): Promise<void> {
+  async forgetDevice(): Promise<void> {
     await this.disconnect();
-    await this.clearStoredCredentials(null);
+    await this.clearStoredCredentials(null, "disconnected");
+  }
+
+  async unpairAndClear(): Promise<void> {
+    await this.forgetDevice();
+  }
+
+  async wakeAndEnsureConnected(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.aesKeyBytes) {
+      await this.sendHeartbeat();
+      return;
+    }
+    const meta = await loadCompanionMeta();
+    if (meta?.desiredConnected && this.pairingSecretBytes && this.state.deviceId) {
+      await this.connectExisting();
+    }
   }
 
   async sendHeartbeat(): Promise<void> {
-    if (this.ws?.readyState !== WebSocket.OPEN || !this.aesKeyBytes || !this.state.deviceId) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.aesKeyBytes || !this.state.deviceId) {
       const meta = await loadCompanionMeta();
-      if (meta?.desiredConnected && this.state.connectionState === "reconnecting") {
-        await this.connectExisting();
+      if (meta?.desiredConnected && this.pairingSecretBytes && !this.manualDisconnect) {
+        if (this.state.connectionState !== "connecting" && this.state.connectionState !== "pairing") {
+          await this.connectExisting();
+        }
       }
       return;
     }
-    await this.sendEncrypted("session.status", { action: "status" });
+    const sent = await this.sendEncrypted("session.status", { action: "status" });
+    if (sent) {
+      this.armHeartbeatTimeout();
+    }
   }
 
   async createTask(goal: string, maxRequests?: number, maxTokens?: number, maxDurationSec?: number): Promise<void> {
@@ -373,7 +468,10 @@ export class CompanionClient {
     return ctx;
   }
 
-  async manageTabsAction(action: "list_tabs" | "open_tab" | "switch_tab" | "close_tab", opts?: { url?: string; tabId?: number; confirmed?: boolean }): Promise<void> {
+  async manageTabsAction(
+    action: "list_tabs" | "open_tab" | "switch_tab" | "close_tab",
+    opts?: { url?: string; tabId?: number; confirmed?: boolean }
+  ): Promise<void> {
     if (!this.state.grantedScopes.includes("manage_tabs")) {
       this.setState({ lastError: "Missing 'manage_tabs' scope on Android Paired Devices." });
       return;
@@ -417,19 +515,30 @@ export class CompanionClient {
     };
 
     socket.onclose = async (ev) => {
-      this.ws = null;
+      if (this.ws === socket) {
+        this.ws = null;
+      }
+      this.stopHeartbeatTimers();
+      this.aesKeyBytes = null;
+      this.pendingResume = null;
       const wasManual = this.manualDisconnect;
-      const isFatalAuthClose = ev.code === 4001 || ev.code === 4002 || ev.code === 4003 || ev.code === 4005 || ev.code === 4006;
+      const isRevokedOrExpired = ev.code === 4001;
+      const isHardRejected = ev.code === 4002 || ev.code === 4003 || ev.code === 4004 || ev.code === 4005 || ev.code === 4006;
 
-      if (ev.code === 4001) {
-        await this.clearStoredCredentials(ev.reason || "Device revoked or session expired on Android.");
+      if (isRevokedOrExpired) {
+        await this.clearStoredCredentials(
+          ev.reason || "Device revoked or session expired on Android.",
+          "needs_repair"
+        );
         return;
       }
-      if (wasManual || isFatalAuthClose || !this.aesKeyBytes || !this.state.deviceId) {
+      if (wasManual || isHardRejected || !this.pairingSecretBytes || !this.state.deviceId) {
         this.pendingPair = null;
         this.setState({
-          connectionState: ev.code >= 4000 ? "error" : "disconnected",
+          connectionState: ev.code >= 4000 ? "needs_repair" : "disconnected",
+          connectedSinceMs: null,
           reconnectAttempt: 0,
+          nextRetryDelayMs: null,
           lastError: ev.reason || this.state.lastError,
         });
         return;
@@ -438,7 +547,7 @@ export class CompanionClient {
     };
 
     socket.onerror = () => {
-      // onclose handles transition and backoff cleanly
+      // onclose handles backoff & reconnect cleanly
     };
   }
 
@@ -453,14 +562,23 @@ export class CompanionClient {
       return;
     }
 
+    if (parsed.type === "resume.challenge") {
+      await this.handleResumeChallenge(parsed);
+      return;
+    }
+
     if (parsed.type === "error") {
       const errPayload = (parsed.payload || {}) as unknown as ErrorPayload;
       this.setState({
         lastError: `${errPayload.code || "ERROR"}: ${errPayload.message || "Unknown server error"}`,
         ...(errPayload.fatal ? { connectionState: "error" as ConnectionState } : {}),
       });
-      if (errPayload.code === "DEVICE_REVOKED" || errPayload.code === "SESSION_EXPIRED") {
-        await this.clearStoredCredentials(errPayload.message);
+      if (
+        errPayload.code === "DEVICE_REVOKED" ||
+        errPayload.code === "SESSION_EXPIRED" ||
+        errPayload.code === "UNKNOWN_DEVICE"
+      ) {
+        await this.clearStoredCredentials(errPayload.message, "needs_repair");
       }
       return;
     }
@@ -504,6 +622,7 @@ export class CompanionClient {
       return;
     }
 
+    this.pairingSecretBytes = derived.aesKeyBytes;
     this.aesKeyBytes = derived.aesKeyBytes;
     this.outboundCounter = 0;
     this.replayGuard = new ReplayCounterGuard(0);
@@ -517,17 +636,12 @@ export class CompanionClient {
       port: pending.port,
       deviceId: resp.deviceId,
       deviceName: resp.deviceName || pending.deviceName,
+      pairingSecretB64: bytesToBase64(derived.aesKeyBytes),
       grantedScopes: granted,
       expiresAt: resp.expiresAt,
       desiredConnected: true,
     };
     await saveCompanionMeta(meta);
-    await saveSessionSecrets({
-      deviceId: resp.deviceId,
-      aesKeyB64: bytesToBase64(derived.aesKeyBytes),
-      outboundCounter: 0,
-      lastInboundCounter: 0,
-    });
 
     this.setState({
       connectionState: "connected",
@@ -535,20 +649,82 @@ export class CompanionClient {
       deviceName: meta.deviceName,
       grantedScopes: granted,
       expiresAt: resp.expiresAt,
+      connectedSinceMs: Date.now(),
       reconnectAttempt: 0,
+      nextRetryDelayMs: null,
       lastError: null,
     });
+    this.startHeartbeatLoop();
 
-    // Request initial task + session snapshot over encrypted channel
     await this.sendEncrypted("hello", {
       clientName: meta.deviceName,
       clientVersion: "1.0.0",
     });
   }
 
+  private async handleResumeChallenge(frame: WireFrame): Promise<void> {
+    const pending = this.pendingResume;
+    this.pendingResume = null;
+    if (!pending || !this.pairingSecretBytes || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const challenge = frame.payload as unknown as ResumeChallengePayload | undefined;
+    if (!challenge?.serverNonce || !challenge.serverProof) {
+      this.closeSocketOnly();
+      this.setState({ connectionState: "error", lastError: "Malformed resume.challenge from Android." });
+      return;
+    }
+
+    const expectedServerProof = await computeResumeProof(
+      this.pairingSecretBytes,
+      "server",
+      pending.deviceId,
+      pending.clientNonce,
+      challenge.serverNonce
+    );
+    if (!constantTimeEqualStrings(expectedServerProof, challenge.serverProof)) {
+      this.closeSocketOnly();
+      this.setState({
+        connectionState: "needs_repair",
+        lastError: "Server resume proof verification failed.",
+      });
+      return;
+    }
+
+    const clientProof = await computeResumeProof(
+      this.pairingSecretBytes,
+      "client",
+      pending.deviceId,
+      pending.clientNonce,
+      challenge.serverNonce
+    );
+    const ephemeralKey = await derivePerConnectionSessionKey(
+      this.pairingSecretBytes,
+      pending.clientNonce,
+      challenge.serverNonce
+    );
+
+    this.aesKeyBytes = ephemeralKey;
+    this.outboundCounter = 0;
+    this.replayGuard = new ReplayCounterGuard(0);
+
+    const confirmPayload: ResumeConfirmPayload = { clientProof };
+    const confirmFrame: WireFrame = {
+      protocolVersion: PROTOCOL_VERSION,
+      type: "resume.confirm",
+      requestId: crypto.randomUUID(),
+      timestampMs: Date.now(),
+      deviceId: pending.deviceId,
+      payload: confirmPayload as unknown as Record<string, unknown>,
+    };
+    this.ws.send(JSON.stringify(confirmFrame));
+    this.startHeartbeatLoop();
+  }
+
   private async handleEncryptedEnvelope(envelope: WireFrame): Promise<void> {
     if (!this.aesKeyBytes || !this.state.deviceId) {
-      throw new Error("Received encrypted envelope without an active session key");
+      throw new Error("Received encrypted envelope without an active per-connection session key");
     }
     if (
       envelope.deviceId !== this.state.deviceId ||
@@ -566,13 +742,7 @@ export class CompanionClient {
 
     const aad = buildAad(PROTOCOL_VERSION, envelope.deviceId, "s2c", envelope.counter);
     const plainJson = await decryptAesGcm(this.aesKeyBytes, envelope.iv, envelope.ciphertext, aad);
-
-    await saveSessionSecrets({
-      deviceId: this.state.deviceId,
-      aesKeyB64: bytesToBase64(this.aesKeyBytes),
-      outboundCounter: this.outboundCounter,
-      lastInboundCounter: this.replayGuard.current(),
-    });
+    this.clearHeartbeatTimeout();
 
     const inner = JSON.parse(plainJson) as unknown;
     if (!isValidProtocolFrame(inner)) {
@@ -590,7 +760,9 @@ export class CompanionClient {
         this.setState({
           connectionState: "connected",
           grantedScopes: granted,
+          connectedSinceMs: this.state.connectedSinceMs ?? Date.now(),
           reconnectAttempt: 0,
+          nextRetryDelayMs: null,
           lastError: null,
         });
         await this.updateStoredScopes(granted);
@@ -638,22 +810,70 @@ export class CompanionClient {
         break;
       }
 
+      case "tool.query": {
+        const q = msg.payload as unknown as ToolQueryPayload | undefined;
+        if (q?.callId) {
+          const cached = this.completedToolResults.get(q.callId);
+          if (cached) {
+            await this.sendEncrypted("tool.result", cached as unknown as Record<string, unknown>, q.callId);
+          } else if (this.inFlightCalls.has(q.callId)) {
+            const inFlightResp: ToolResultPayload = {
+              callId: q.callId,
+              toolName: "",
+              success: false,
+              failureReason: "IN_FLIGHT",
+              observed: "Tool execution still in progress",
+              inFlight: true,
+              untrusted: true,
+            };
+            await this.sendEncrypted("tool.result", inFlightResp as unknown as Record<string, unknown>, q.callId);
+          } else {
+            const missingResp: ToolResultPayload = {
+              callId: q.callId,
+              toolName: "",
+              success: false,
+              failureReason: "CALL_NOT_FOUND",
+              observed: "No active or recent tool call found",
+              inFlight: false,
+              untrusted: true,
+            };
+            await this.sendEncrypted("tool.result", missingResp as unknown as Record<string, unknown>, q.callId);
+          }
+        }
+        break;
+      }
+
       case "tool.request": {
         const req = msg.payload as unknown as ToolRequestPayload;
         if (req?.callId && req?.toolName) {
-          const outcome = await this.browser.executeOnActiveTab(req.toolName, req.args || {});
-          const result: ToolResultPayload = {
-            callId: req.callId,
-            toolName: req.toolName,
-            ...outcome,
-            untrusted: true,
-          };
-          await this.sendEncrypted("tool.result", result as unknown as Record<string, unknown>, req.callId);
-          const tabs = await this.browser.listTabs().catch(() => this.state.tabs);
-          const targetTab = this.browser.getTargetTabInfo
-            ? await this.browser.getTargetTabInfo().catch(() => this.state.targetTab)
-            : this.state.targetTab;
-          this.setState({ tabs, targetTab });
+          const cached = this.completedToolResults.get(req.callId);
+          if (cached) {
+            await this.sendEncrypted("tool.result", cached as unknown as Record<string, unknown>, req.callId);
+            break;
+          }
+          if (this.inFlightCalls.has(req.callId)) {
+            break;
+          }
+          this.inFlightCalls.add(req.callId);
+          try {
+            const outcome = await this.browser.executeOnActiveTab(req.toolName, req.args || {});
+            const result: ToolResultPayload = {
+              callId: req.callId,
+              toolName: req.toolName,
+              ...outcome,
+              inFlight: false,
+              untrusted: true,
+            };
+            this.cacheToolResult(req.callId, result);
+            await this.sendEncrypted("tool.result", result as unknown as Record<string, unknown>, req.callId);
+            const tabs = await this.browser.listTabs().catch(() => this.state.tabs);
+            const targetTab = this.browser.getTargetTabInfo
+              ? await this.browser.getTargetTabInfo().catch(() => this.state.targetTab)
+              : this.state.targetTab;
+            this.setState({ tabs, targetTab });
+          } finally {
+            this.inFlightCalls.delete(req.callId);
+          }
         }
         break;
       }
@@ -668,6 +888,18 @@ export class CompanionClient {
 
       default:
         break;
+    }
+  }
+
+  private cacheToolResult(callId: string, result: ToolResultPayload) {
+    if (this.completedToolResults.has(callId)) {
+      this.completedToolResults.delete(callId);
+    }
+    this.completedToolResults.set(callId, result);
+    while (this.completedToolResults.size > this.maxCachedToolResults) {
+      const oldestKey = this.completedToolResults.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.completedToolResults.delete(oldestKey);
     }
   }
 
@@ -701,31 +933,54 @@ export class CompanionClient {
       ciphertext: ciphertextB64,
     };
     this.ws.send(JSON.stringify(envelope));
-    await saveSessionSecrets({
-      deviceId: this.state.deviceId,
-      aesKeyB64: bytesToBase64(this.aesKeyBytes),
-      outboundCounter: this.outboundCounter,
-      lastInboundCounter: this.replayGuard.current(),
-    });
     return true;
+  }
+
+  private startHeartbeatLoop() {
+    this.stopHeartbeatTimers();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.heartbeatIntervalTimer = setInterval(() => {
+      void this.sendHeartbeat();
+    }, this.heartbeatIntervalMs);
+  }
+
+  private armHeartbeatTimeout() {
+    this.clearHeartbeatTimeout();
+    if (this.heartbeatTimeoutMs <= 0) return;
+    this.heartbeatTimeoutTimer = setTimeout(() => {
+      if (this.ws && !this.manualDisconnect) {
+        this.closeSocketOnly();
+        this.aesKeyBytes = null;
+        this.scheduleReconnect("Heartbeat timed out");
+      }
+    }, this.heartbeatTimeoutMs);
+  }
+
+  private clearHeartbeatTimeout() {
+    if (this.heartbeatTimeoutTimer !== null) {
+      clearTimeout(this.heartbeatTimeoutTimer);
+      this.heartbeatTimeoutTimer = null;
+    }
+  }
+
+  private stopHeartbeatTimers() {
+    if (this.heartbeatIntervalTimer !== null) {
+      clearInterval(this.heartbeatIntervalTimer);
+      this.heartbeatIntervalTimer = null;
+    }
+    this.clearHeartbeatTimeout();
   }
 
   private scheduleReconnect(reason: string) {
     this.clearReconnectTimer();
     const nextAttempt = this.state.reconnectAttempt + 1;
     const delayMs = computeReconnectDelayMs(nextAttempt, DEFAULT_RECONNECT_POLICY);
-    if (delayMs === null) {
-      this.setState({
-        connectionState: "disconnected",
-        reconnectAttempt: 0,
-        lastError: `Disconnected after ${DEFAULT_RECONNECT_POLICY.maxAttempts} reconnect attempts (${reason}).`,
-      });
-      return;
-    }
     this.setState({
       connectionState: "reconnecting",
+      connectedSinceMs: null,
       reconnectAttempt: nextAttempt,
-      lastError: `${reason}. Reconnecting (${nextAttempt}/${DEFAULT_RECONNECT_POLICY.maxAttempts}) in ${Math.round(delayMs / 1000)}s...`,
+      nextRetryDelayMs: delayMs,
+      lastError: `${reason}. Reconnecting (attempt ${nextAttempt}) in ${Math.round(delayMs / 1000)}s...`,
     });
     this.reconnectTimer = setTimeout(() => {
       void this.connectExisting();
@@ -768,18 +1023,22 @@ export class CompanionClient {
     }
   }
 
-  private async clearStoredCredentials(reason: string | null) {
+  private async clearStoredCredentials(reason: string | null, nextState: ConnectionState) {
+    this.stopHeartbeatTimers();
+    this.clearReconnectTimer();
+    this.pairingSecretBytes = null;
     this.aesKeyBytes = null;
     this.outboundCounter = 0;
     this.replayGuard = new ReplayCounterGuard(0);
-    await clearSessionSecrets();
     await clearCompanionMeta();
     this.setState({
-      connectionState: "disconnected",
+      connectionState: nextState,
       deviceId: null,
       grantedScopes: [],
       expiresAt: null,
+      connectedSinceMs: null,
       reconnectAttempt: 0,
+      nextRetryDelayMs: null,
       pendingConfirmations: [],
       lastError: reason,
     });

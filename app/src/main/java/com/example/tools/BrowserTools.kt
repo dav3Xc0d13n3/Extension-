@@ -83,7 +83,13 @@ class OpenBrowserTabTool(
         val res = browserController.openUrl(url)
         val wrapped = res.snapshot?.let { formatWrappedWebSnapshot(it) }.orEmpty()
         val output = if (wrapped.isNotBlank()) "${res.observed}\n$wrapped" else res.observed
-        return ToolResult(success = res.success, output = output, isError = !res.success)
+        val verified = res.success && (res.snapshot?.title?.isNotBlank() == true || res.snapshot?.url?.isNotBlank() == true)
+        return ToolResult(
+            success = res.success,
+            output = output,
+            isError = !res.success,
+            outcomeState = if (!res.success) "FAILED" else if (verified) "VERIFIED" else "LAUNCHED"
+        )
     }
 }
 
@@ -115,7 +121,13 @@ class NavigateBrowserTool(
         val res = browserController.openUrl(url)
         val wrapped = res.snapshot?.let { formatWrappedWebSnapshot(it) }.orEmpty()
         val output = if (wrapped.isNotBlank()) "${res.observed}\n$wrapped" else res.observed
-        return ToolResult(success = res.success, output = output, isError = !res.success)
+        val verified = res.success && (res.snapshot?.title?.isNotBlank() == true || res.snapshot?.url?.isNotBlank() == true)
+        return ToolResult(
+            success = res.success,
+            output = output,
+            isError = !res.success,
+            outcomeState = if (!res.success) "FAILED" else if (verified) "VERIFIED" else "LAUNCHED"
+        )
     }
 }
 
@@ -146,6 +158,7 @@ class InspectWebpageTool(
         }
         return ToolResult(
             success = true,
+            outcomeState = "VERIFIED",
             output = formatWrappedWebSnapshot(res.snapshot)
         )
     }
@@ -301,6 +314,29 @@ class SelectWebOptionTool(
         val option = (args["option"] as JsonPrimitive).content.trim()
         val selector = (args["selector"] as? JsonPrimitive)?.contentOrNull?.trim()
         val query = (args["query"] as? JsonPrimitive)?.contentOrNull?.trim()
+        val riskEval = RiskPolicy.evaluateInteraction(
+            toolName = name,
+            targetCandidates = listOf(option, selector, query),
+            actionDescription = "Select option '$option' on '${selector ?: query}'",
+            approvedActions = ctx.approvedActions
+        )
+        if (riskEval.requiresConfirmation) {
+            ctx.notificationSink.showAlertNotification(
+                ctx.taskId,
+                "NEMO AI Confirmation Required",
+                riskEval.confirmationPrompt
+            )
+            return ToolResult(
+                success = false,
+                output = "BLOCKED_BY_RISK_POLICY: ${riskEval.confirmationPrompt}",
+                isError = false,
+                requiresUserAction = true,
+                confirmationPrompt = riskEval.confirmationPrompt,
+                confirmationActionSummary = riskEval.actionSummary,
+                confirmationRisk = riskEval.riskLevel.name,
+                confirmationActionKey = riskEval.actionKey
+            )
+        }
         val res = browserController.selectOption(
             optionValueOrText = option,
             selector = selector,
