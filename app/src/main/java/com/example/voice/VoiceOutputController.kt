@@ -11,8 +11,10 @@ import com.example.settings.SafeLogger
 import com.example.settings.VoiceNarrationMode
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -22,6 +24,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 object VoiceNarrationGate {
     fun buildProgressUtterance(
@@ -95,7 +99,8 @@ class AndroidVoiceOutputController(
         val eventId: String?,
         val text: String,
         val queueMode: Int,
-        val speechRate: Float
+        val speechRate: Float,
+        val done: CompletableDeferred<Unit> = CompletableDeferred()
     )
 
     private val appContext = context.applicationContext
@@ -103,6 +108,8 @@ class AndroidVoiceOutputController(
     private val dedupeLock = Any()
     private val inMemorySpokenIds = LinkedHashSet<String>()
     private val recentTextsByTime = LinkedHashMap<String, Long>()
+    private val processingMutex = Mutex()
+    private val inFlightCompletions = ConcurrentLinkedQueue<CompletableDeferred<Unit>>()
 
     private val queueDispatcher = Executors.newSingleThreadExecutor { r ->
         Thread(r, "nemo-tts-queue").apply { isDaemon = true }
@@ -210,8 +217,10 @@ class AndroidVoiceOutputController(
     }
 
     override fun stopSpeaking() {
-        while (queueChannel.tryReceive().isSuccess) {
-            // Drain pending queued items
+        while (true) {
+            val drained = queueChannel.tryReceive().getOrNull() ?: break
+            drained.done.complete(Unit)
+            inFlightCompletions.remove(drained.done)
         }
         runCatching { tts?.stop() }
         _isSpeaking.value = false
@@ -219,6 +228,8 @@ class AndroidVoiceOutputController(
 
     override fun shutdown() {
         stopSpeaking()
+        inFlightCompletions.forEach { it.complete(Unit) }
+        inFlightCompletions.clear()
         queueChannel.close()
         queueScope.cancel()
         runCatching { queueDispatcher.close() }
@@ -234,6 +245,11 @@ class AndroidVoiceOutputController(
         while (true) {
             val next = queueChannel.tryReceive().getOrNull() ?: break
             processQueuedUtterance(next)
+        }
+        while (true) {
+            val pending = inFlightCompletions.toList()
+            if (pending.isEmpty()) break
+            pending.forEach { it.await() }
         }
     }
 
@@ -267,52 +283,63 @@ class AndroidVoiceOutputController(
                 }
             }
         }
-        queueChannel.trySend(
-            QueuedUtterance(
-                eventId = eventId,
-                text = normalized,
-                queueMode = queueMode,
-                speechRate = speechRate.coerceIn(0.5f, 2.0f)
-            )
+        val utterance = QueuedUtterance(
+            eventId = eventId,
+            text = normalized,
+            queueMode = queueMode,
+            speechRate = speechRate.coerceIn(0.5f, 2.0f)
         )
+        inFlightCompletions.add(utterance.done)
+        val sent = queueChannel.trySend(utterance)
+        if (!sent.isSuccess) {
+            utterance.done.complete(Unit)
+            inFlightCompletions.remove(utterance.done)
+        }
     }
 
     private suspend fun processQueuedUtterance(item: QueuedUtterance) {
-        val eid = item.eventId
-        val dao = spokenEventDao
-        if (eid != null && dao != null) {
-            val alreadyInDb = runCatching { dao.exists(eid) }.getOrDefault(false)
-            if (alreadyInDb) {
-                return
-            }
-            runCatching {
-                dao.insert(
-                    SpokenEvent(
-                        eventId = eid,
-                        textHash = sha256Short(item.text),
-                        spokenAtMs = nowMs()
-                    )
-                )
-            }
-        }
+        processingMutex.withLock {
+            try {
+                val eid = item.eventId
+                val dao = spokenEventDao
+                if (eid != null && dao != null) {
+                    val alreadyInDb = runCatching { dao.exists(eid) }.getOrDefault(false)
+                    if (alreadyInDb) {
+                        return
+                    }
+                    runCatching {
+                        dao.insert(
+                            SpokenEvent(
+                                eventId = eid,
+                                textHash = sha256Short(item.text),
+                                spokenAtMs = nowMs()
+                            )
+                        )
+                    }
+                }
 
-        testSpeakSink?.let { sink ->
-            _isSpeaking.value = true
-            sink(item.text, item.queueMode, item.speechRate)
-            _isSpeaking.value = false
-            return
-        }
+                testSpeakSink?.let { sink ->
+                    _isSpeaking.value = true
+                    sink(item.text, item.queueMode, item.speechRate)
+                    _isSpeaking.value = false
+                    return
+                }
 
-        val engine = tts ?: return
-        if (!_isReady.value) return
-        val id = "nemo_tts_${utteranceCounter.incrementAndGet()}"
-        val params = Bundle()
-        _isSpeaking.value = true
-        runCatching { engine.setSpeechRate(item.speechRate) }
-        val res = runCatching { engine.speak(item.text, item.queueMode, params, id) }
-            .getOrDefault(TextToSpeech.ERROR)
-        if (res != TextToSpeech.SUCCESS) {
-            _isSpeaking.value = false
+                val engine = tts ?: return
+                if (!_isReady.value) return
+                val id = "nemo_tts_${utteranceCounter.incrementAndGet()}"
+                val params = Bundle()
+                _isSpeaking.value = true
+                runCatching { engine.setSpeechRate(item.speechRate) }
+                val res = runCatching { engine.speak(item.text, item.queueMode, params, id) }
+                    .getOrDefault(TextToSpeech.ERROR)
+                if (res != TextToSpeech.SUCCESS) {
+                    _isSpeaking.value = false
+                }
+            } finally {
+                item.done.complete(Unit)
+                inFlightCompletions.remove(item.done)
+            }
         }
     }
 

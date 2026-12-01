@@ -261,18 +261,22 @@ class FinalBuildHardeningTest {
                 stepCounter++
                 ChatCompletionResult(
                     assistantContent = "",
-                    toolCalls = listOf(parseCall("w$stepCounter", "wait", """{"seconds":1,"reason":"tick-$stepCounter"}""")),
+                    toolCalls = listOf(parseCall("o$stepCounter", "open_url", """{"url":"https://step-$stepCounter.example"}""")),
                     promptTokens = 10, completionTokens = 10, totalTokens = 20, finishReason = "tool_calls"
                 )
             }
         }
-        val fastTools = ToolRegistry.createStage1Registry(urlLauncher = UrlLauncher { true }, waitSleepFn = { })
+        val fastTools = ToolRegistry.createStage1Registry(urlLauncher = UrlLauncher { true })
         val engine2 = AgentEngine(loopingLlm, fastTools, taskRepo, sink, logger)
         val tid2 = taskRepo.createTask("Max iterations", "m", 50, 50_000, 120_000L, maxIterations = 2)
         engine2.runTask(tid2, InMemorySettingsStore(ProviderSettings(apiKey = "k", selectedModel = "m", maxIterationsPerTask = 2, askBeforeRunningPlans = false)).settings.value)
         val paused2 = taskRepo.getTask(tid2)!!
         assertEquals(TaskStatus.PAUSED, paused2.status)
-        assertTrue(paused2.errorMessage.orEmpty().contains("maximum iterations", ignoreCase = true))
+        val events2 = taskRepo.getEvents(tid2).joinToString(" | ") { "${it.eventType}:${it.title}(${it.detail})" }
+        assertTrue(
+            "Expected maximum iterations pause, got errorMessage='${paused2.errorMessage}', events=[$events2]",
+            paused2.errorMessage.orEmpty().contains("maximum iterations", ignoreCase = true)
+        )
         assertEquals(3, loopingLlm.callCount) // 1 plan + 2 iterations
     }
 
